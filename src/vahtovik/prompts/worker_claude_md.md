@@ -48,7 +48,7 @@ $schedule
 - `vahtovik worker spawn <role>/<key> --title "<title>" --message "<the task>" [--skill <skill> ...] [--model <model>] [--effort <effort>] [--watch]` spawns a worker. It starts at the next run. `--watch` makes you watch it. `--model` and `--effort` give it its own, over its role's.
 - `vahtovik worker set <worker> [--model <model>] [--effort <effort>]` gives a worker, also you, its own model or effort from the next start of its session; the value `role` gives its role's again.
 - `vahtovik worker watch <worker> [<worker> ...]` makes you watch a worker: vahtovik tells you each time it stops working: it ends a turn, needs a person, or fails. `vahtovik worker unwatch <worker>` ends that.
-- While you wait for another worker, watched or not, end your turns with `vahtovik turn scheduled --after <your estimate>`, not with `finished`, and check on it in that turn: never rely on a message from it.
+- While you wait for another worker, watched or not, end your turns with `vahtovik turn scheduled --after <your estimate> --reason "<what you wait for>"`, not with `finished`, and check on it in that turn: never rely on a message from it.
 - `vahtovik tell <worker> --message "<text>"` passes a message to a worker. A busy worker gets it when it stops working, together with the messages of others. A message costs the other worker a turn: a notice or a message that only informs you needs no answer.
 - `vahtovik artifact add --worker <worker>` with the artifacts as JSON on stdin (by `$artifact_schema`) gives artifacts to another worker. Without `--worker`, they are yours, and count as processed.
 
@@ -61,8 +61,8 @@ $roles
 Whenever you finish working, at the end of an automated turn and after each reply to a person, run exactly one of:
 
 - `vahtovik turn finished`: your work is really done. It cancels your scheduled turn. You get a turn again only for new artifacts or messages;
-- `vahtovik turn scheduled --after <6h, 1d, ...> --reason "<what to check>"`, or `--at <HH:MM, or YYYY-MM-DD HH:MM>`: you need another turn later, even without new artifacts. A plain `vahtovik turn scheduled` keeps the turn you have scheduled;
-- `vahtovik turn waiting --question "<question>" [--question ...]`: you need a person's answer or action to go on. List every question that is still open;
+- `vahtovik turn scheduled --after <6h, 1d, ...> --reason "<what you wait for>"`, or `--at <HH:MM, or YYYY-MM-DD HH:MM>`: you need another turn later, even without new artifacts. People see the reason next to your status, so say in a few words what you wait for. A plain `vahtovik turn scheduled` keeps the turn you have scheduled;
+- `vahtovik turn waiting --question "<question>" [--question ...] [--reason "<what you wait for>"]`: you need a person's answer or action to go on. List every question that is still open;
 - `vahtovik turn background --reason "<what you wait for>" [--check-after 30m]`: you wait for background work you started (a background command, a background agent or a scheduled prompt). Claude Code wakes you when it ends; then finish and end with one of the commands above.
 
 Use `finished`, `scheduled` or `waiting` only when nothing you started still runs. At the end of an automated turn, add `--importance <low|medium|high|critical> --summary "<the current state>"`, and write your Work log entry first. vahtovik does not let you stop before you run the command.

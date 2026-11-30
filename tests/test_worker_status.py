@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from conftest import artifact, give, run_turns, status_action, turn_answer, work_log
@@ -83,6 +84,8 @@ def test_prompt_hook_marks_the_worker_running_and_keeps_the_session_id(project):
     ({"status": "finished", "summary": "S."}, "give --importance too"),
     ({"status": "finished", "importance": "low", "summary": "S."}, "Work log entry"),
     ({"status": "scheduled", "importance": "low", "summary": "S."}, "no scheduled turn to keep"),
+    ({"status": "scheduled", "after": timedelta(hours=1)}, "scheduled needs --reason"),
+    ({"status": "scheduled", "at": datetime(2099, 1, 1, tzinfo=timezone.utc), "reason": " "}, "scheduled needs --reason"),
     ({"status": "finished", "after": object()}, "for `vahtovik turn scheduled`"),
 ])
 def test_declare_explains_what_to_fix(project, kwargs, error):
@@ -103,6 +106,43 @@ def test_interactive_status_needs_no_importance_or_work_log(project, monkeypatch
     assert cli.main(["turn", "waiting"]) == 2
     assert "at least one --question" in capsys.readouterr().err
     assert f"r1/{row['id']}-g: Status waiting (1 question)" in (cfg.root / "data/journal.log").read_text()
+
+
+def test_status_shows_the_reason_in_brackets(project, monkeypatch, capsys):
+    cfg, state, row = _setup(project)
+    monkeypatch.setenv("VAHTOVIK_WORKER", row["id"])
+    name = workers.name(row)
+
+    def shown() -> tuple[str, str, str]:
+        """The worker's line in `status`, `status -v` and `worker list`."""
+        lines = []
+        for command in (["status"], ["status", "-v"], ["worker", "list"]):
+            capsys.readouterr()
+            assert cli.main(command) == 0
+            lines.append(next(line for line in capsys.readouterr().out.splitlines() if name in line))
+        return tuple(lines)
+
+    assert cli.main(["turn", "scheduled", "--after", "5h", "--reason", "waiting for the merge request"]) == 0
+    assert state.worker(row["id"])["status_reason"] == "waiting for the merge request"
+    table, details, listed = shown()
+    assert "scheduled (waiting for the merge request), in " in table
+    assert "| scheduled (waiting for the merge request), next scheduled turn " in details
+    assert "· scheduled (waiting for the merge request), next turn " in listed
+
+    assert cli.main(["turn", "waiting", "--question", "Shall I go on?"]) == 0
+    assert state.worker(row["id"])["status_reason"] == "waiting for a person's answer"
+    assert "waiting (waiting for a person's answer), 1 question" in shown()[0]
+    long = "waiting for the customer to answer " + "x" * 100
+    assert cli.main(["turn", "waiting", "--question", "Shall I go on?", "--reason", long]) == 0
+    table, details, _listed = shown()
+    assert f"waiting ({long[:57]}...), 1 question" in table and f"waiting ({long})" in details
+
+    assert cli.main(["turn", "finished", "--reason", "the report went out"]) == 0
+    assert "finished (the report went out)" in shown()[0]
+    assert cli.main(["turn", "finished"]) == 0
+    assert state.worker(row["id"])["status_reason"] is None
+    table = shown()[0]
+    assert "finished" in table and "(" not in table.split("finished")[1].split("$")[0]
 
 
 def test_turn_command_reports_errors_to_the_agent(project):

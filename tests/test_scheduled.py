@@ -53,13 +53,14 @@ def test_a_scheduled_turn_comes_without_new_artifacts(project):
 
 def test_a_turn_can_be_scheduled_at_a_time_of_the_day(project):
     give(project, artifact("a1", "g"))
-    project.queue({"mode": "interactive", "actions": [work_log(), _scheduled_action("--at", "07:30")]})
+    project.queue({"mode": "interactive", "actions": [work_log(), _scheduled_action(
+        "--at", "07:30", "--reason", "waiting for  the release")]})
     cfg, state = _turns(project)
     row = state.active_worker("r1", "g")
     at = datetime.fromisoformat(row["scheduled_at"]).astimezone()
     assert row["status"] == "scheduled" and at.strftime("%H:%M") == "07:30"
     assert timedelta(0) < _in(row) <= timedelta(days=1)
-    assert row["scheduled_reason"] == "a check you scheduled"
+    assert row["scheduled_reason"] == row["status_reason"] == "waiting for the release"
     workers.prepare(cfg, state, row)  # as before the next start
     assert f"Your next scheduled turn is at {at:%Y-%m-%d} 07:30" in (workers.folder(cfg, row) / "CLAUDE.md").read_text()
 

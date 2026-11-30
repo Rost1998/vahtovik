@@ -27,11 +27,13 @@ log = logging.getLogger(__name__)
 
 IMPORTANCE = ("low", "medium", "high", "critical")
 MAX_STOP_BLOCKS = 3
-COMMAND = ('`vahtovik turn finished` if your work is really done, or `vahtovik turn scheduled --after 6h` (or '
-           '`--at 08:00`) if you need another turn later, or `vahtovik turn waiting --question "..."` if you need a '
+COMMAND = ('`vahtovik turn finished` if your work is really done, or `vahtovik turn scheduled --after 6h --reason '
+           '"<what you wait for>"` (or `--at 08:00`) if you need another turn later, or `vahtovik turn waiting '
+           '--question "..."` if you need a '
            "person's answer (add `--importance` and `--summary` at the end of an automated turn), or "
            '`vahtovik turn background --reason "..."` if you wait for background work you started')
 DONE = ("finished", "scheduled", "waiting")  # statuses of an agent that says it is done
+WAITING_REASON = "waiting for a person's answer"  # the reason of a `waiting` worker that gave none
 DONE_TASKS = ("completed", "failed", "killed", "stopped", "cancelled", "canceled", "done", "error")
 
 
@@ -78,8 +80,12 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
             summary: str | None = None, questions: list[str] | None = None, turn_id: str | None = None,
             reason: str | None = None, check_after: timedelta | None = None, after: timedelta | None = None,
             at: datetime | None = None) -> str:
-    """Record the status the agent gives with `vahtovik turn`. Raises StatusError with what to fix."""
+    """Record the status the agent gives with `vahtovik turn`. Raises StatusError with what to fix.
+
+    `reason` says in a few words what the worker waits for; every place that shows the status shows it
+    (operations.status_text)."""
     questions = [q for q in (questions or []) if q.strip()]
+    reason = " ".join((reason or "").split()) or None
     if status != "scheduled" and (after is not None or at is not None):
         raise StatusError("--after and --at are for `vahtovik turn scheduled`")
     if status == "background":
@@ -101,7 +107,8 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
     context_file.replace_section(context, "Open questions", context_file.questions_text(questions), after="Summary")
     # A run starts turns by the status and the new artifacts: it must not see the one without the other.
     with state.transaction():
-        state.set_status(row["id"], status, schedule[1] if schedule else None, questions=questions)
+        why = schedule[1] if schedule else reason or (WAITING_REASON if status == "waiting" else None)
+        state.set_status(row["id"], status, why, questions=questions)
         if status == "finished":  # the work is really done
             state.set_schedule(row["id"], None)
         elif status == "scheduled":
@@ -124,15 +131,16 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
 
 
 def _schedule(row, after: timedelta | None, at: datetime | None, reason: str | None) -> tuple[str, str]:
-    """When and why the worker gets its next scheduled turn: `--after`, `--at`, or, with neither, the scheduled
-    turn it has already."""
-    reason = (reason or "").strip()
+    """When and why the worker gets its next scheduled turn: `--after` or `--at` with a reason, or, with neither,
+    the scheduled turn it has already."""
     if after is not None and at is not None:
         raise StatusError("give --after or --at, not both")
+    if (after is not None or at is not None) and not reason:
+        raise StatusError('scheduled needs --reason "<what you wait for, in a few words>"')
     if after is not None:
-        return utc_iso(datetime.now(timezone.utc) + after), reason or "a check you scheduled"
+        return utc_iso(datetime.now(timezone.utc) + after), reason
     if at is not None:
-        return utc_iso(at), reason or "a check you scheduled"
+        return utc_iso(at), reason
     if not row["scheduled_at"]:
         raise StatusError("you have no scheduled turn to keep: give --after (such as 6h) or --at (such as 08:00, "
                           "or 2026-11-25 08:00): when you need your next turn")

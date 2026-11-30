@@ -345,11 +345,12 @@ def _processed(state: State) -> dict[str, int]:
 
 
 def _short_status(row) -> str:
-    status = row["status"]
-    if status == "waiting":
+    """A worker's status in the status table: "scheduled (waiting for the merge request), in 5h"."""
+    status = operations.status_with_reason(row, 60)
+    if row["status"] == "waiting":
         status += f", {plural(len(json.loads(row['questions'] or '[]')), 'question')}"
-    if status == "scheduled" and row["scheduled_at"]:
-        status += f" ({_left(row['scheduled_at'])})"
+    if row["status"] == "scheduled" and row["scheduled_at"]:
+        status += f", {_left(row['scheduled_at'])}"
     return status
 
 
@@ -562,7 +563,7 @@ def _status_details(cfg: Config, state: State, roles: list[str], everything: boo
         shown, more = _shown(state, name, everything)
         hidden += more
         for row in shown:
-            status = row["status"] + (f": {row['status_reason']}" if row["status_reason"] else "")
+            status = operations.status_with_reason(row)
             status += f", check after {human(datetime.fromisoformat(row['check_after']))}" if row["check_after"] else ""
             status += (f", next scheduled turn {human(datetime.fromisoformat(row['scheduled_at']))}"
                        if row["scheduled_at"] else "")
@@ -813,7 +814,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--importance", choices=worker_status.IMPORTANCE, help="required at the end of an automated turn")
     p.add_argument("--summary", help="the current state in one or two sentences; required at the end of an automated turn")
     p.add_argument("--question", action="append", default=[], help="an open question; repeat for each one")
-    p.add_argument("--reason", help="background: what you wait for; scheduled: what the next turn should check")
+    p.add_argument("--reason", help="what you wait for, in a few words: status shows it in brackets, and a "
+                                    "scheduled turn starts with it. Required for background, and for scheduled "
+                                    "with --after or --at")
     p.add_argument("--after", help="scheduled: how long until your next turn, for example 6h or 1d")
     p.add_argument("--at", help="scheduled: when your next turn comes: HH:MM (its next occurrence) or "
                                 "YYYY-MM-DD HH:MM, in local time")

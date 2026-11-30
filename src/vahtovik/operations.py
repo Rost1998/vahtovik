@@ -127,7 +127,7 @@ def watch(cfg: Config, state: State, refs: list[str], watcher: str | None = None
         state.add_watch(who["id"], row["id"])
         log.info("%s: Watches %s now", workers.label(who), workers.name(row))
         lines.append(f"{workers.name(who)} watches {workers.name(row)} now: {WATCH}")
-        lines.append(f"  it is {status_text(row)} now: {doing(state, row)[:300]}")
+        lines.append(f"  it is {status_text(row, REASON_SHOWN)} now: {doing(state, row)[:300]}")
     return lines
 
 
@@ -146,19 +146,30 @@ def unwatch(cfg: Config, state: State, refs: list[str], watcher: str | None = No
     return lines
 
 
+REASON_SHOWN = 80  # the characters of a status reason that a list shows; `worker show` and `status -v` show all
+
+
 def _ago(value: str | None) -> str:
     return human(datetime.fromisoformat(value)) if value else "never"
 
 
-def status_text(row) -> str:
-    """A worker's status for people: "scheduled for 2026-11-24 18:00", "waiting, 2 questions", "failed: ..."."""
-    text = row["status"]
+def status_with_reason(row, limit: int | None = None) -> str:
+    """A worker's status and, in brackets, its reason: what the worker waits for, or what is wrong with it.
+    "scheduled (waiting for the merge request)". `limit` cuts a long reason."""
+    reason = " ".join((row["status_reason"] or "").split())
+    if limit and len(reason) > limit:
+        reason = reason[:limit - 3].rstrip() + "..."
+    return row["status"] + (f" ({reason})" if reason else "")
+
+
+def status_text(row, limit: int | None = None) -> str:
+    """A worker's status for people: "scheduled (waiting for the merge request), next turn 2026-11-24 18:00",
+    "waiting (waiting for a person's answer), 2 questions", "failed (...)"."""
+    text = status_with_reason(row, limit)
     if row["status"] == "waiting":
         text += f", {plural(len(json.loads(row['questions'] or '[]')), 'question')}"
     if row["scheduled_at"]:
         text += f", next turn {_ago(row['scheduled_at'])}"
-    if row["status_reason"] and row["status"] in ("failed", "maintenance", "background"):
-        text += f": {row['status_reason'][:80]}"
     if row["archived_at"]:
         text = f"archived {_ago(row['archived_at'])}: {row['archive_reason']}"
     return text
@@ -186,7 +197,7 @@ def list_workers(cfg: Config, state: State, role: str | None = None, status: str
     by_id = {r["id"]: r for r in rows}
 
     def lines_for(row, depth: int) -> list[str]:
-        head = (f"{'  ' * depth}{workers.name(row)} · {row['role']} · {status_text(row)} · "
+        head = (f"{'  ' * depth}{workers.name(row)} · {row['role']} · {status_text(row, REASON_SHOWN)} · "
                 f"spawned by {workers.describe_spawner(state, row['spawned_by'])} · {row['title']}")
         return [head, f"{'  ' * depth}  {doing(state, row)[:300]}"]
 
@@ -218,8 +229,7 @@ def show(cfg: Config, state: State, ref: str) -> list[str]:
     lines = [
         f"worker {workers.name(row)}: {row['title']}",
         f"  role: {row['role']}; key: {row['key']}; id: {row['id']}",
-        f"  status: {status_text(row)}" + (f" ({row['status_reason']})" if row["status_reason"] and row["status"]
-                                             not in ("failed", "maintenance", "background") else ""),
+        f"  status: {status_text(row)}",
     ]
     questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
     lines += [f"  open question: {q}" for q in questions]
