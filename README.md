@@ -18,7 +18,7 @@ Requirements: [uv](https://docs.astral.sh/uv/), [Claude Code](https://code.claud
 uv sync
 uv run vahtovik check                                   # config, knowledge, roles, pollers, channels, environment
 uv run vahtovik run --poller uv-releases --force --dry-run
-uv run vahtovik status                                  # pollers, workers, their status and cost; -v for all details
+uv run vahtovik status                                  # pollers, workers, their status and cost; -v for all details, --all for workers that finished long ago
 uv run vahtovik worker list                             # what each worker does
 uv run vahtovik log                                     # what vahtovik did
 uv run vahtovik open uv-tracker/uv-0-13                 # talk to a worker
@@ -148,7 +148,7 @@ If vahtovik's tmux server is not running, vahtovik starts it with `systemd-run -
 
 ### Status and scheduling
 
-Every worker has a status, shown by `vahtovik status` and `vahtovik worker list`. The agent ends every automated turn, and every reply to a person or a message, with one command, and gives the status that is true:
+Every worker has a status, shown by `vahtovik status` and `vahtovik worker list`. `vahtovik status` leaves out the workers that finished more than 24 hours ago; `vahtovik status --all` shows them too. The agent ends every automated turn, and every reply to a person or a message, with one command, and gives the status that is true:
 
 - `vahtovik turn finished`: its work is really done. This cancels its scheduled turn, if it has one, and the worker gets no more turns by itself: only new artifacts, a message, or you opening it start it again;
 - `vahtovik turn scheduled --after 6h [--reason "..."]`, or `--at 08:00` (its next occurrence, local time) or `--at "2026-12-01 09:00"`: it needs nothing from a person now, but another turn later, even without new artifacts, for example to see whether something announced has happened. The worker is `scheduled` until that turn starts. A plain `vahtovik turn scheduled`, without `--after` and `--at`, keeps the turn it has scheduled already, as after a reply to you while its check still waits; without one, the command refuses;
@@ -420,7 +420,7 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 | `messages [C] [-n N]` | an input channel's last N messages (default 20, 0 for all), with vahtovik's replies, oldest first; inside a channel session, the channel comes from the environment |
 | `acknowledge --text T [--to ID]` | for channel agents: send one short line at once that the person's messages arrived, with the session's context size added, such as "(22k)"; by default in reply to the last waiting message; once per batch, never retried |
 | `log [TEXT] [-n N] [-f]` | the last N journal lines (default 40, 0 for all) that contain TEXT; `-f` keeps showing new lines |
-| `status [--role R] [-v]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. `-v` gives all details as text instead |
+| `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
 | `install-timer [--every 1m]` | start vahtovik periodically with a systemd user timer |
 | `uninstall-timer` | remove that timer |
 | `check` | validate the config, the knowledge layer, the skills and credentials of roles, sources and channels, `claude`, who each Claude login is logged in as, their trust of the project folder, and tmux |

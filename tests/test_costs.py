@@ -90,6 +90,33 @@ def test_status_shows_the_cost_of_each_worker_its_role_and_all(project, capsys):
                         "all      |    $2.95 |   $4.45 |   $13.95\n")
 
 
+def test_status_leaves_out_workers_that_finished_long_ago_unless_all(project, capsys):
+    _cfg, state, _claude = project.load()
+    for worker_id, key, status, hours in (("aaaaaa", "busy", "waiting", 72), ("bbbbbb", "fresh", "finished", 1),
+                                          ("cccccc", "old", "finished", 48)):
+        _worker(state, worker_id, key)
+        state.set_status(worker_id, status, questions=["Why?"] if status == "waiting" else None)
+        state.execute("UPDATE workers SET status_at = ? WHERE id = ?",
+                      utc_iso(datetime.now(timezone.utc) - timedelta(hours=hours)), worker_id)
+    state.execute("INSERT INTO artifacts (worker, id, status) VALUES ('cccccc', 'a1', 'processed')")
+    note = "1 worker that finished more than 24 hours ago is hidden; --all shows it"
+
+    def total(out: str) -> str:
+        return next(line for line in out.splitlines() if "| total" in line).split(" | ")[4].strip()
+
+    for more in ([], ["-v"]):
+        assert cli.main(["status", *more]) == 0
+        out = capsys.readouterr().out
+        assert "aaaaaa-busy" in out and "bbbbbb-fresh" in out and "cccccc-old" not in out and note in out
+        assert cli.main(["status", "--all", *more]) == 0
+        out = capsys.readouterr().out
+        assert all(name in out for name in ("aaaaaa-busy", "bbbbbb-fresh", "cccccc-old")) and "hidden" not in out
+    assert cli.main(["status"]) == 0
+    hidden = total(capsys.readouterr().out)
+    assert cli.main(["status", "--all"]) == 0
+    assert hidden == total(capsys.readouterr().out) == "1"  # the totals count the hidden worker's artifact
+
+
 def test_a_session_keeps_its_last_total(project):
     _cfg, state, claude = project.load()
     _worker(state, "aaaaaa", "g")

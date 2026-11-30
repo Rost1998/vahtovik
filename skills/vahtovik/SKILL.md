@@ -37,7 +37,7 @@ Run vahtovik as `uv run vahtovik ...` in the project folder.
 - **Channels**, in `vahtovik.yaml`: vahtovik's own, how it talks to the person: your replies, the watchdog's notices, usage warnings. A channel names a skill with a `send` script (and `receive` for `input`), its credentials and settings. Workers never use them; they report with their skills' scripts.
 - **Channel-input**: a channel with `input` is read by its skill's `receive` script, and you answer the person's messages from it (`channel/SKILL.md`). After a quiet pause (`new_session_after`), a new session starts with the last few messages in its prompt.
 - **Configuration**: `vahtovik.yaml` holds the login mode, the Claude accounts that roles and pollers can use (`claude.accounts`: Claude Code profile folders), the model and effort per stage, how many turns work at once, `notices`, and the channels.
-- **Records**: `uv run vahtovik status [--role R] [-v]` shows the state, costs, and the Claude plan's usage limits. `uv run vahtovik log [text]` shows what happened. `uv run vahtovik worker list|show` show the workers. Each worker's `context.md` has its history.
+- **Records**: `uv run vahtovik status [--role R] [-v] [--all]` shows the state, costs, and the Claude plan's usage limits; it leaves out the workers that finished more than 24 hours ago, unless `--all`. `uv run vahtovik log [text]` shows what happened. `uv run vahtovik worker list|show` show the workers. Each worker's `context.md` has its history.
 
 ## Rules
 

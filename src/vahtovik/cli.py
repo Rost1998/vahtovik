@@ -319,7 +319,7 @@ def cmd_status(args) -> int:
     if args.role:
         cfg.role(args.role)
     roles = [args.role] if args.role else sorted(cfg.roles)
-    (_status_details if args.verbose else _status_table)(cfg, state, roles)
+    (_status_details if args.verbose else _status_table)(cfg, state, roles, args.all)
     return 0
 
 
@@ -353,10 +353,29 @@ def _short_status(row) -> str:
     return status
 
 
-def _status_table(cfg: Config, state: State, roles: list[str]) -> None:
+FINISHED_SHOWN = timedelta(days=1)  # status shows a finished worker this long, and longer only with --all
+
+
+def _shown(state: State, role: str, everything: bool) -> tuple[list, int]:
+    """The role's workers that status shows, and how many it hides: the ones that finished more than
+    FINISHED_SHOWN ago, unless `everything`. Totals count the hidden ones too."""
+    rows, since = state.workers([role]), _since(FINISHED_SHOWN)
+    shown = [r for r in rows if everything or r["status"] != "finished"
+             or (r["status_at"] or r["updated_at"]) >= since]
+    return shown, len(rows) - len(shown)
+
+
+def _hidden_note(hidden: int) -> list[str]:
+    if not hidden:
+        return []
+    return [f"{plural(hidden, 'worker')} that finished more than {FINISHED_SHOWN // timedelta(hours=1)} hours ago "
+            f"{'is' if hidden == 1 else 'are'} hidden; --all shows {'it' if hidden == 1 else 'them'}"]
+
+
+def _status_table(cfg: Config, state: State, roles: list[str], everything: bool = False) -> None:
     """A table of the pollers, then one row per worker and a total row per role, with what the workers cost in the
     last 24 hours and 30 days. Artifacts are the processed ones. Then the input channels, the usage limits, and
-    what the sessions of each kind cost."""
+    what the sessions of each kind cost. Workers that finished long ago are left out unless `everything`."""
     pollers = [p for p in cfg.pollers.values() if set(p.roles) & set(roles)] if roles != sorted(cfg.roles) \
         else list(cfg.pollers.values())
     rows = [[p.name, "enabled" if p.enabled else "disabled", _period(state, p), ", ".join(p.roles)] for p in pollers]
@@ -367,10 +386,12 @@ def _status_table(cfg: Config, state: State, roles: list[str]) -> None:
     worker_costs = [state.worker_costs(_since(period)) for period in PERIODS.values()]
     role_of = _role_of_workers(state)
     processed = _processed(state)
-    rows, total = [], 0
+    rows, total, hidden = [], 0, 0
     for name in roles:
         role_rows = []
-        for row in state.workers([name]):
+        shown, more = _shown(state, name, everything)
+        hidden += more
+        for row in shown:
             parent = row["parent"] or ""
             role_rows.append(["", workers.name(row), _short_status(row), parent, str(processed.get(row["id"], 0)),
                               *(_money(c, lambda k, i=row["id"]: k == i) for c in worker_costs)])
@@ -384,6 +405,8 @@ def _status_table(cfg: Config, state: State, roles: list[str]) -> None:
               *(_money(c, lambda k: role_of.get(k) in roles) for c in worker_costs)]
     for line in _table(["role", "workers", "status", "parent", "artifacts", *PERIODS], rows, footer,
                        right=(4, 5, 6)):
+        print(line)
+    for line in _hidden_note(hidden):
         print(line)
     print()
     for line in _inputs(cfg, state) + _usage(cfg, state):
@@ -512,7 +535,8 @@ def _spent(worker_costs: list[dict], test) -> str:
     return ", ".join(f"{_money(c, test)} in {label}" for c, label in zip(worker_costs, DETAIL_PERIODS))
 
 
-def _status_details(cfg: Config, state: State, roles: list[str]) -> None:
+def _status_details(cfg: Config, state: State, roles: list[str], everything: bool = False) -> None:
+    hidden = 0
     worker_costs = [state.worker_costs(_since(p) if p else None) for p in DETAIL_PERIODS.values()]
     role_of = _role_of_workers(state)
     for poller in cfg.pollers.values():
@@ -535,7 +559,9 @@ def _status_details(cfg: Config, state: State, roles: list[str]) -> None:
         print(f"role {name}: skills {', '.join(role.skills) or 'shared only'}"
               + (f", account {role.account}" if role.account else "")
               + f", workers {_spent(worker_costs, lambda k, r=name: role_of.get(k) == r)}")
-        for row in state.workers([name]):
+        shown, more = _shown(state, name, everything)
+        hidden += more
+        for row in shown:
             status = row["status"] + (f": {row['status_reason']}" if row["status_reason"] else "")
             status += f", check after {human(datetime.fromisoformat(row['check_after']))}" if row["check_after"] else ""
             status += (f", next scheduled turn {human(datetime.fromisoformat(row['scheduled_at']))}"
@@ -549,6 +575,8 @@ def _status_details(cfg: Config, state: State, roles: list[str]) -> None:
                   + f" | artifacts {_counts(state, 'artifacts', row['id'])} | "
                   f"messages {_counts(state, 'inbox', row['id'])} | session {row['session_id'] or 'none yet'} | "
                   f"{_spent(worker_costs, lambda k, i=row['id']: k == i)}")
+    for line in _hidden_note(hidden):
+        print(line)
     print(f"undelivered messages: {state.undelivered()}")
     print()
     for line in _inputs(cfg, state, verbose=True) + _usage(cfg, state):
@@ -890,6 +918,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--role", help="only this role, its workers and its pollers")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="all details as text: sources, workers, status reasons")
+    p.add_argument("--all", action="store_true", help="workers that finished more than 24 hours ago too")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("log", help="show the journal of what vahtovik did")
