@@ -333,7 +333,9 @@ def _debug(cfg: Config, state: State, row, action: str, what: str, reason: str) 
 
 def notify(cfg: Config, state: State, tmux: Tmux) -> None:
     """Send a notice about each worker that waits for a person, needs attention, or failed for good, unless a
-    person looks at its window. Repeat it every `notify_every`."""
+    person looks at its window. Repeat it every `notify_every`. A waiting worker reports its questions itself, so
+    its notice is a reminder: the first comes `notify_waiting_after` after it asked, and repeats every
+    `notify_waiting_every`."""
     now = datetime.now(timezone.utc)
     watched = {w.worker for w in tmux.windows() if w.clients}
     for row in state.workers():
@@ -343,8 +345,13 @@ def notify(cfg: Config, state: State, tmux: Tmux) -> None:
             continue
         if row["status"] == "failed" and worker_turn.retries_left(state, row):
             continue  # a later run retries the turn
-        last, every = row["notified_at"], cfg.watchdog.notify_every
+        waiting = row["status"] == "waiting"
+        last = row["notified_at"]
+        every = cfg.watchdog.notify_waiting_every if waiting else cfg.watchdog.notify_every
         if last and (not every or now - datetime.fromisoformat(last) < every):
+            continue
+        if waiting and not last and row["status_at"] and (
+                now - datetime.fromisoformat(row["status_at"]) < cfg.watchdog.notify_waiting_after):
             continue
         _send_notice(cfg, state, row)
 

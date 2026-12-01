@@ -58,7 +58,10 @@ class TmuxSettings:
 @dataclass
 class WatchdogSettings:
     every: timedelta = timedelta(minutes=5)  # a run starts with the watchdog once this long has passed; 0: every run
-    notify_every: timedelta = timedelta(hours=6)  # repeat a notice this often; 0 never repeats
+    notify_every: timedelta = timedelta(hours=6)  # repeat a notice about maintenance or failed; 0 never repeats
+    # a waiting worker reports its questions itself, so its notice is a reminder:
+    notify_waiting_after: timedelta = timedelta(hours=24)  # the first comes this long after it asked; 0: at once
+    notify_waiting_every: timedelta = timedelta(hours=24)  # and repeats this often; 0 never repeats
     long_turn_after: timedelta = timedelta(hours=3)  # warn once about a turn running this long; 0 never warns
 
 
@@ -424,7 +427,7 @@ def _load_watchdog(raw: object) -> WatchdogSettings:
         raise ConfigError("watchdog must be a mapping")
     raw = raw or {}
     settings = WatchdogSettings()
-    for name in ("every", "notify_every", "long_turn_after"):
+    for name in ("every", "notify_every", "notify_waiting_after", "notify_waiting_every", "long_turn_after"):
         if name in raw:
             value = raw[name]
             setattr(settings, name, timedelta(0) if value in (0, "0") else parse_interval(value))

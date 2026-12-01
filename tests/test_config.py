@@ -151,10 +151,14 @@ def test_parallel_turns_is_5_unless_set(project):
 
 
 def test_watchdog_timing_settings(project):
-    assert config_mod.load(project.root).watchdog.every == timedelta(minutes=5)
-    _edit_yaml(project.root / "vahtovik.yaml", lambda d: d.update(watchdog={"every": "1m", "notify_every": "2h"}))
+    settings = config_mod.load(project.root).watchdog
+    assert settings.every == timedelta(minutes=5)
+    assert settings.notify_waiting_after == settings.notify_waiting_every == timedelta(hours=24)
+    _edit_yaml(project.root / "vahtovik.yaml", lambda d: d.update(watchdog={
+        "every": "1m", "notify_every": "2h", "notify_waiting_after": 0, "notify_waiting_every": "12h"}))
     settings = config_mod.load(project.root).watchdog
     assert settings.notify_every == timedelta(hours=2) and settings.every == timedelta(minutes=1)
+    assert settings.notify_waiting_after == timedelta(0) and settings.notify_waiting_every == timedelta(hours=12)
 
 
 def test_usage_settings_have_defaults_and_can_be_changed(project):

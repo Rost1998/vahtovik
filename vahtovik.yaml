@@ -20,7 +20,10 @@ tmux:                         # workers run in windows of this tmux session; `va
 
 watchdog:                     # looks after the worker windows at the start of a run (see README)
   every: 5m                   # how often; 0: at every run
-  notify_every: 6h            # repeat a notice about a worker that waits for you or needs attention; 0: never
+  notify_every: 6h            # repeat a notice about a worker that needs attention or failed; 0: never
+  notify_waiting_after: 24h   # the first notice about a worker that waits for your answer comes this long
+                              # after it asked: it reports its questions itself; 0: at once
+  notify_waiting_every: 24h   # repeat that notice this often; 0: never
   long_turn_after: 3h         # warn once about a worker turn running this long; 0: never
 
 usage:                        # warns you when the Claude plan's usage limits fill up (see README, Usage limits)
