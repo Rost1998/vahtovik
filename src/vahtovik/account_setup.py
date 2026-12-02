@@ -231,9 +231,15 @@ def token_on(screen: str) -> str | None:
     return found
 
 
+def plan(status: dict) -> str | None:
+    """The account's plan, from what `claude auth status` says: its tier, or its kind when the tier says nothing."""
+    tier = status.get("planTier")
+    return (tier if tier and tier != "other" else None) or status.get("subscriptionType") or status.get("authMethod")
+
+
 def _who(status: dict) -> str:
-    plan = status.get("planTier") or status.get("subscriptionType") or status.get("authMethod")
-    return str(status.get("email") or "an account without an email") + (f" ({plan})" if plan else "")
+    found = plan(status)
+    return str(status.get("email") or "an account without an email") + (f" ({found})" if found else "")
 
 
 def _say(text: str) -> None:

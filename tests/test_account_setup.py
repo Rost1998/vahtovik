@@ -101,6 +101,12 @@ def test_a_token_is_read_from_a_wrapped_and_a_framed_screen():
     assert account_setup.token_on("sk-ant-oat01-first\n\nsk-ant-oat01-second\n") == "sk-ant-oat01-second"
 
 
+def test_the_plan_is_the_tier_or_the_kind_of_subscription():
+    assert account_setup.plan({"planTier": "max_20x", "subscriptionType": "max"}) == "max_20x"
+    assert account_setup.plan({"planTier": "other", "subscriptionType": "team"}) == "team"  # as a team plan says
+    assert account_setup.plan({"authMethod": "claude.ai"}) == "claude.ai" and account_setup.plan({}) is None
+
+
 def test_list_shows_each_account(project, capsys):
     project.account("work", token=None, login={"loggedIn": False})
     cfg, state, _ = project.load()

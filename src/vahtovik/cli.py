@@ -752,7 +752,7 @@ def _check_accounts(cfg: Config, claude: Claude, logins: bool) -> list[str]:
             problems.append(f"{name}: the login in {claude.profile(account)} has ended, so vahtovik cannot see its "
                             f"usage and leaves it only when a session hits the limit; {again}")
         elif logins:
-            plan = status.get("planTier") or status.get("subscriptionType") or status.get("authMethod")
+            plan = account_setup.plan(status)
             ends = str(status.get("loginExpiresAt") or "")[:10]
             print(f"{name}: logged in" + (f" as {status['email']}" if status.get("email") else "")
                   + (f" ({plan})" if plan else "") + (f", login ends {ends}" if ends else ""))
