@@ -18,13 +18,17 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _usage(percent: float, weekly: float = 5, reset: datetime | None = None) -> dict:
-    """What the usage check of an account answers: its 5-hour limit at `percent`."""
+def _usage(percent: float, weekly: float = 5, reset: datetime | None = None, **models: float) -> dict:
+    """What the usage check of an account answers: its 5-hour limit at `percent`, and the weekly limit of each
+    model named, such as Fable=99."""
+    week = (now() + timedelta(days=6)).isoformat()
     return {"rate_limits_available": True, "rate_limits": {"limits": [
         {"kind": "session", "percent": percent, "resets_at": (reset or now() + timedelta(hours=3)).isoformat(),
          "scope": None},
-        {"kind": "weekly_all", "percent": weekly, "resets_at": (now() + timedelta(days=6)).isoformat(),
-         "scope": None}]}}
+        {"kind": "weekly_all", "percent": weekly, "resets_at": week, "scope": None},
+        *({"kind": "weekly_scoped", "percent": value, "resets_at": week,
+           "scope": {"model": {"id": None, "display_name": label}, "surface": None}}
+          for label, value in models.items())]}}
 
 
 NO_NUMBERS = {"rate_limits_available": False, "rate_limits": None}  # as after the account's login ended
@@ -44,6 +48,44 @@ def _checked(project, **percents):
 
 def _folder(project, name: str):
     return project.root / "data" / "accounts" / name
+
+
+@pytest.mark.parametrize("model, families", [
+    ("opus", {"opus"}), ("default", {"opus"}), ("fable", {"fable"}), ("sonnet", {"sonnet"}),
+    ("Opus[1m]", {"opus"}),  # the suffix is not part of the setting
+    ("claude-fable-5-1", {"fable"}),  # a real model that the table lists
+    ("claude-fable-5-2", {"fable"}),  # a real model that a setting of the table stands for
+    ("opusplan", {"opus", "sonnet"}),  # Opus in plan mode, Sonnet otherwise
+])
+def test_a_sessions_model_is_its_setting_as_claude_code_resolves_it(project, model, families):
+    cfg, state, _ = _checked(project, main=10)
+    assert accounts.families(state, "main", model) == families
+
+
+def test_an_unlisted_model_setting_gets_one_warning_and_every_limit_counts(project, caplog):
+    cfg, state, _ = project.load()
+    assert accounts.families(state, "main", "opus") is None  # no answer from Claude Code yet
+    assert "does not list" not in caplog.text
+    project.account("main", usage=_usage(10, weekly=20, Fable=99))
+    cfg, state, _ = _checked(project)
+    assert accounts.families(state, "main", "best") is None and accounts.families(state, "main", "Best") is None
+    assert accounts.families(state, "main", "my-own-model") is None
+    assert caplog.text.count("Claude Code does not list the model setting `best` (account main), so vahtovik "
+                             "cannot tell which model such sessions use: every limit of an account counts") == 1
+    assert caplog.text.count("does not list the model setting") == 2  # one for each setting
+    assert accounts.level(cfg, state, "main", "best") == 99
+
+
+def test_a_limit_of_a_single_model_counts_only_for_sessions_that_use_it(project):
+    project.account("main", usage=_usage(10, weekly=20, Fable=99, Premium=60))
+    cfg, state, _ = _checked(project)
+    assert accounts.level(cfg, state, "main", "fable") == 99
+    assert accounts.level(cfg, state, "main", "opus") == 60  # "Premium" names no model family: it counts for all
+    assert accounts.level(cfg, state, "main", "opusplan") == 60
+    assert accounts.level(cfg, state, "main") == 99  # for people: the fullest limit of all
+    project.account("main", usage=_usage(98, weekly=20, Fable=30))
+    cfg, state, _ = _checked(project)
+    assert accounts.level(cfg, state, "main", "fable") == 98  # the limits for all models count for Fable too
 
 
 def test_the_old_account_settings_are_config_errors(project):

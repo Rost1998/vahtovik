@@ -118,6 +118,48 @@ def test_older_answers_without_rows_are_read_from_their_fields(project, usage):
     assert lines[1] == "The weekly Opus limit is at 85% (past 80%). It has no reset time."
 
 
+# The rows that Claude Code 2.1.334 answered for a real account on 2026-12-02, shortened.
+REAL_ROWS = [
+    {"kind": "session", "group": "session", "percent": 100, "severity": "critical",
+     "resets_at": "2026-12-01T17:50:00.445923+00:00", "scope": None, "is_active": True},
+    {"kind": "weekly_all", "group": "weekly", "percent": 69, "severity": "normal",
+     "resets_at": "2026-12-02T07:59:59.445948+00:00", "scope": None, "is_active": False},
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 66, "severity": "normal",
+     "resets_at": "2026-12-02T08:00:00.446132+00:00",
+     "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}, "is_active": False},
+]
+
+
+def test_a_limit_knows_the_model_it_is_for():
+    found = usage_limits.meters({"limits": REAL_ROWS + [
+        {"kind": "weekly_scoped", "percent": 3, "resets_at": None,
+         "scope": {"model": None, "surface": {"display_name": "Cowork"}}}]})
+    assert [(m.key, m.model) for m in found] == [
+        ("session", None), ("weekly_all", None), ("weekly_scoped:Fable", "Fable"), ("weekly_scoped:Cowork", None)]
+    assert found[2].name == "the weekly Fable limit" and found[3].name == "the weekly Cowork limit"
+    old = usage_limits.meters({"five_hour": {"utilization": 1, "resets_at": None},
+                               "seven_day_opus": {"utilization": 2, "resets_at": None}})
+    assert [(m.key, m.model) for m in old] == [("session", None), ("weekly_scoped:Opus", "Opus")]
+
+
+def test_numbers_stored_before_limits_knew_their_model_still_load(project):
+    _cfg, state, _ = project.load()
+    state.set_meta("usage_last:main", json.dumps({"at": now().isoformat(), "meters": [
+        {"key": "weekly_scoped:Fable", "name": "the weekly Fable limit", "percent": 50.0, "resets_at": None}]}))
+    meter, = usage_limits.last(state, "main")[1]
+    assert meter.percent == 50 and meter.model is None  # it counts for every session until the next check
+
+
+def test_a_check_also_stores_what_each_model_setting_stands_for(project, usage):
+    from vahtovik import accounts
+    state = _check(project)
+    table = accounts.models(state, "main")
+    assert table["opus"] == "claude-opus-5-5" and table["default"] == "claude-opus-5-5"
+    assert table["fable"] == "claude-fable-5-2"
+    call, = project._lines(project.log_file.with_name("calls.jsonl.usage"))
+    assert call["requests"] == ["initialize", "get_usage"]  # one call of Claude Code for both
+
+
 def test_the_check_waits_for_usage_every_and_skips_an_api_key(project, usage):
     cfg, state, claude = project.load()
     usage_limits.check(cfg, state, claude)

@@ -40,9 +40,12 @@ class Meter:
     name: str  # for people, such as "the 5-hour limit"
     percent: float
     resets_at: str | None  # ISO time
+    # Claude's label of the model that a single-model limit is for, such as "Fable": the limit counts only for
+    # sessions that use that model (accounts.applies). None: the limit counts for every session.
+    model: str | None = None
 
 
-def _meter(kind: str, label: str | None, percent: object, resets_at: object) -> Meter | None:
+def _meter(kind: str, label: str | None, percent: object, resets_at: object, model: str | None = None) -> Meter | None:
     if isinstance(percent, bool) or not isinstance(percent, (int, float)):
         return None
     if label:
@@ -50,7 +53,7 @@ def _meter(kind: str, label: str | None, percent: object, resets_at: object) -> 
     else:
         name = NAMES.get(kind, f"the {kind.replace('_', ' ')} limit")
     return Meter(f"{kind}:{label}" if label else kind, name, float(percent),
-                 resets_at if isinstance(resets_at, str) else None)
+                 resets_at if isinstance(resets_at, str) else None, model)
 
 
 def meters(rate_limits: dict) -> list[Meter]:
@@ -62,14 +65,15 @@ def meters(rate_limits: dict) -> list[Meter]:
             if not isinstance(row, dict):
                 continue
             scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
-            label = next((part["display_name"] for part in (scope.get("model"), scope.get("surface"))
-                          if isinstance(part, dict) and part.get("display_name")), None)
-            found.append(_meter(str(row.get("kind") or "usage"), label, row.get("percent"), row.get("resets_at")))
+            model, surface = (str(part["display_name"]) if isinstance(part, dict) and part.get("display_name")
+                              else None for part in (scope.get("model"), scope.get("surface")))
+            found.append(_meter(str(row.get("kind") or "usage"), model or surface, row.get("percent"),
+                                row.get("resets_at"), model))
     else:
         for field, (kind, label) in OLD_FIELDS.items():
             window = rate_limits.get(field)
             if isinstance(window, dict):
-                found.append(_meter(kind, label, window.get("utilization"), window.get("resets_at")))
+                found.append(_meter(kind, label, window.get("utilization"), window.get("resets_at"), label))
     return [m for m in found if m]
 
 
@@ -106,7 +110,7 @@ def check_account(cfg: Config, state: State, claude: Claude, account: str, dry_r
         return
     state.set_meta(_key("usage_checked_at", account), utc_iso(now))
     try:
-        rate_limits = claude.plan_usage(account)
+        rate_limits, models = claude.plan_usage(account)
     except UsageError as exc:
         if not state.get_meta(_key("usage_error", account)):  # one line until a check works again
             log.error("Failed checking Claude usage%s: %s", _of(account), exc)
@@ -115,6 +119,8 @@ def check_account(cfg: Config, state: State, claude: Claude, account: str, dry_r
     if state.get_meta(_key("usage_error", account)):
         log.info("Checked Claude usage%s again after a failure", _of(account))
         state.set_meta(_key("usage_error", account), "")
+    if models is not None:  # what each model setting stands for on the account (accounts.families)
+        state.set_meta(_key(accounts.MODELS, account), json.dumps(models))
     found = meters(rate_limits) if rate_limits else []
     state.set_meta(_key("usage_last", account),
                    json.dumps({"at": utc_iso(now), "meters": [asdict(m) for m in found]}))

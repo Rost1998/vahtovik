@@ -43,7 +43,7 @@ MOVED = ("vahtovik: your session runs on another Claude account now, because the
 
 def full(cfg: Config, state: State, name: str, now: datetime | None = None) -> bool:
     """Whether the account can take no session now: a limit at 100 percent, or it rests after a limit."""
-    percent = accounts.level(cfg, state, name, now)
+    percent = accounts.level(cfg, state, name, now=now)
     return accounts.held(state, name, now) or (percent is not None and percent >= 100)
 
 
@@ -191,7 +191,7 @@ def _lines(cfg: Config, state: State) -> list[str]:
             lines.append(f"- {name}: no token")
             continue
         found = usage_limits.last(state, name)
-        meters = found[1] if found and accounts.level(cfg, state, name, now) is not None else []
+        meters = found[1] if found and accounts.level(cfg, state, name, now=now) is not None else []
         top = max(meters, key=lambda m: m.percent, default=None)
         text = f"{top.name} is at {round(top.percent)}%, {usage_limits.resets(top, now)}" if top else "usage unknown"
         lines.append(f"- {name}: {text}" + ("; it rests after a limit" if accounts.held(state, name, now) else ""))

@@ -18,9 +18,10 @@ screen does, before the prompt); "hang" (interactive: stop responding after the 
 "wake" ({"after": seconds, "actions": [...]}: then the background work ends, and like Claude Code the fake
 wakes the agent with a task notification prompt that runs these actions).
 
-With --input-format stream-json it answers the get_usage control request instead, as Claude Code does without an
-AI session: from the JSON file fake-usage.json in $CLAUDE_CONFIG_DIR, else from $FAKE_CLAUDE_USAGE ({"exit": code}
-fails), or with "plan limits do not apply" when there is no such file. These starts are logged to
+With --input-format stream-json it answers control requests instead, as Claude Code does without an AI session.
+`get_usage`: from the JSON file fake-usage.json in $CLAUDE_CONFIG_DIR, else from $FAKE_CLAUDE_USAGE ({"exit": code}
+fails), or with "plan limits do not apply" when there is no such file. `initialize`: the table of model settings,
+from fake-models.json in $CLAUDE_CONFIG_DIR ({setting: real model}), else MODELS. These starts are logged to
 $FAKE_CLAUDE_LOG.usage, not to $FAKE_CLAUDE_LOG.
 
 `claude auth status` prints fake-auth.json in $CLAUDE_CONFIG_DIR, or "not logged in". It is not logged.
@@ -171,19 +172,29 @@ class Session:
         return answers
 
 
+MODELS = {"default": "claude-opus-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2",
+          "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5", "claude-fable-5-1": "claude-fable-5-1",
+          "claude-opus-4-8": "claude-opus-4-8"}  # as Claude Code 2.1.334 answered on 2026-12-02
+
+
 def usage(stdin: str) -> int:
-    request = json.loads(stdin.splitlines()[0])
-    _log(".usage", {"request": request, "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
-                    "api_key": "ANTHROPIC_API_KEY" in os.environ})
-    own = Path(os.environ.get("CLAUDE_CONFIG_DIR") or "/nonexistent") / "fake-usage.json"  # a profile's own
+    requests = [json.loads(line) for line in stdin.splitlines() if line.strip()]
+    kinds = [r["request"]["subtype"] for r in requests]
+    _log(".usage", {"request": requests[kinds.index("get_usage")], "requests": kinds,
+                    "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"), "api_key": "ANTHROPIC_API_KEY" in os.environ})
+    folder = Path(os.environ.get("CLAUDE_CONFIG_DIR") or "/nonexistent")
+    own = folder / "fake-usage.json"  # a profile's own
     path = own if own.is_file() else Path(os.environ.get("FAKE_CLAUDE_USAGE") or "/nonexistent")
     answer = json.loads(path.read_text()) if path.is_file() else {"rate_limits_available": False, "rate_limits": None}
     if "exit" in answer:
         print(answer.get("stderr", "fake usage failure"), file=sys.stderr)
         return answer["exit"]
-    print(json.dumps({"type": "system", "subtype": "init"}))
-    print(json.dumps({"type": "control_response", "response": {
-        "subtype": "success", "request_id": request["request_id"], "response": answer}}))
+    table = json.loads((folder / "fake-models.json").read_text()) if (folder / "fake-models.json").is_file() else MODELS
+    for request in requests:
+        response = answer if request["request"]["subtype"] == "get_usage" else {"models": [
+            {"value": value, "resolvedModel": real, "displayName": value.title()} for value, real in table.items()]}
+        print(json.dumps({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request["request_id"], "response": response}}))
     return 0
 
 

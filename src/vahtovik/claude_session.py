@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 SESSION_MISSING = "No conversation found"
 USAGE_REQUEST = {"type": "control_request", "request_id": "vahtovik-usage",  # what /usage shows, see plan_usage()
                  "request": {"subtype": "get_usage", "skip_behaviors": True}}
+MODELS_REQUEST = {"type": "control_request", "request_id": "vahtovik-models",  # what each model setting stands for
+                  "request": {"subtype": "initialize"}}
 USAGE_TIMEOUT = 60
 CONTEXT_USAGE = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")  # a step's context
 
@@ -221,37 +223,59 @@ class Claude:
         """The environment in which Claude Code uses the login in the account's folder, and makes it."""
         return self._base_env(account=account)
 
-    def plan_usage(self, account: str) -> dict | None:
-        """How full the limits of the account's Claude plan are: the `rate_limits` that Claude Code's /usage shows,
-        or None when it has none, as after the login in the account's folder ended. Claude Code answers this
-        control request without an AI session, with that login, which it refreshes itself: a token alone gets no
-        numbers. Raises UsageError when it gives no answer."""
+    def plan_usage(self, account: str) -> tuple[dict | None, dict[str, str] | None]:
+        """Two things that Claude Code answers in one call, without an AI session, with the login in the account's
+        folder, which it refreshes itself:
+
+        - how full the limits of the account's Claude plan are: the `rate_limits` that Claude Code's /usage shows,
+          or None when it has none, as after that login ended. A token alone gets no numbers;
+        - what each model setting stands for on the account: setting -> real model, such as `opus` ->
+          `claude-opus-5-5`; None when Claude Code did not say.
+
+        Raises UsageError when it gives no answer about the usage."""
         args = [self.cfg.claude.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                 "--verbose", "--no-session-persistence", "--strict-mcp-config"]
+        requests = json.dumps(MODELS_REQUEST) + "\n" + json.dumps(USAGE_REQUEST) + "\n"
         try:
-            proc = subprocess.run(args, input=json.dumps(USAGE_REQUEST) + "\n", text=True, capture_output=True,
+            proc = subprocess.run(args, input=requests, text=True, capture_output=True,
                                   cwd=self.cfg.root, env=self._base_env(account=account), timeout=USAGE_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise UsageError(f"{self.cfg.claude.binary} gave no answer in {USAGE_TIMEOUT} s") from None
         except OSError as exc:
             raise UsageError(f"cannot run {self.cfg.claude.binary}: {exc}") from None
+        answers = {}
         for line in proc.stdout.splitlines():
             try:
                 item = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(item, dict) or item.get("type") != "control_response":
-                continue
-            response = item.get("response") or {}
-            if response.get("subtype") != "success":
-                raise UsageError(tail(str(response.get("error") or response)))
-            answer = response.get("response") or {}
-            if not answer.get("rate_limits_available"):
-                return None
-            if not isinstance(answer.get("rate_limits"), dict):
-                raise UsageError("Claude Code could not get the usage from claude.ai")
-            return answer["rate_limits"]
-        raise UsageError(tail(proc.stderr or proc.stdout) or f"exit code {proc.returncode}")
+            if isinstance(item, dict) and item.get("type") == "control_response":
+                response = item.get("response") or {}
+                answers[response.get("request_id")] = response
+        usage = answers.get(USAGE_REQUEST["request_id"])
+        if usage is None:
+            raise UsageError(tail(proc.stderr or proc.stdout) or f"exit code {proc.returncode}")
+        if usage.get("subtype") != "success":
+            raise UsageError(tail(str(usage.get("error") or usage)))
+        return self._rate_limits(usage.get("response") or {}), self._models(answers.get(MODELS_REQUEST["request_id"]))
+
+    @staticmethod
+    def _rate_limits(answer: dict) -> dict | None:
+        if not answer.get("rate_limits_available"):
+            return None
+        if not isinstance(answer.get("rate_limits"), dict):
+            raise UsageError("Claude Code could not get the usage from claude.ai")
+        return answer["rate_limits"]
+
+    @staticmethod
+    def _models(response: dict | None) -> dict[str, str] | None:
+        """Claude Code's table of model settings, from its answer to `initialize`."""
+        rows = ((response or {}).get("response") or {}).get("models") if (response or {}).get("subtype") == "success" \
+            else None
+        if not isinstance(rows, list):
+            return None
+        return {str(row["value"]).lower(): str(row["resolvedModel"]).lower() for row in rows
+                if isinstance(row, dict) and row.get("value") and row.get("resolvedModel")}
 
     def login(self, account: str) -> dict | None:
         """What `claude auth status` says about the login in the account's folder, such as loggedIn, email and

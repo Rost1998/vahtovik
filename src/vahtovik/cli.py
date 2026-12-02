@@ -476,7 +476,7 @@ def _usage(cfg: Config, state: State) -> list[str]:
         head = f"Claude account {account}" + (f" ({', '.join(notes)})" if notes else "")
         last = usage_limits.last(state, account)
         if last and last[1]:
-            old = "" if accounts.level(cfg, state, account, now) is not None else ", too old to count"
+            old = "" if accounts.level(cfg, state, account, now=now) is not None else ", too old to count"
             lines.append(f"{head}: usage at {human(last[0])}{old}:")
             lines += [f"  {m.name.removeprefix('the ')}: {round(m.percent)}%, {usage_limits.resets(m, now)}"
                       for m in last[1]]

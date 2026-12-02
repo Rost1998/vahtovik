@@ -9,6 +9,10 @@ An account is a folder, data/accounts/<name>/, and a token, knowledge/credential
 - Sessions run with the token (CLAUDE_CODE_OAUTH_TOKEN). A token lasts a year, a login about a month: an account
   whose login has ended is still used, without usage numbers.
 
+Which limits count for a session (level): the 5-hour limit and the weekly limit for all models count for every
+session; the limit of a single model, such as Fable, only for a session that uses that model. vahtovik knows the
+model from the session's model setting, as Claude Code resolves it for the account (families).
+
 Which account a session gets (pick):
 
 - New work, a worker turn or a monitoring session, starts only on an account below `usage.switch_at` percent.
@@ -21,8 +25,10 @@ Which account a session gets (pick):
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -35,6 +41,10 @@ log = logging.getLogger(__name__)
 TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
 CURRENT = "account_current"  # the state key of the account that new sessions get
 WAITING = "accounts_waiting"  # the state key of why new work waits now
+MODELS = "account_models"  # the state key, with the account, of Claude Code's table: model setting -> real model
+UNLISTED = "models_unlisted"  # the state key of the model settings that the journal has a warning about
+BOTH = {"opusplan": ("opus", "sonnet")}  # a setting that uses two models: Opus in plan mode, Sonnet otherwise
+FAMILY = re.compile(r"claude-([a-z]+)")  # the family in a real model's name: claude-fable-5-2 -> fable
 STALE = timedelta(hours=1)  # usage numbers older than this, and than three checks, say nothing
 HOLD = timedelta(hours=1)  # how long an account that hit a limit rests when no reset time is known
 ADD = "vahtovik account add <name>"
@@ -109,17 +119,73 @@ def linked(cfg: Config, name: str) -> bool:
     return link.is_symlink() and link.resolve() == conversations(cfg)
 
 
-def level(cfg: Config, state: State, name: str, now: datetime | None = None) -> float | None:
-    """How full the account is: its highest limit, in percent, at its last usage check. A limit that has reset
-    since then counts as empty. None when there are no fresh numbers, as after its login ended."""
+def setting(model: str) -> str:
+    """A model setting as Claude Code's table has it: `Opus[1m]` -> `opus`."""
+    return re.sub(r"(\[1m\])+$", "", model.strip().lower())
+
+
+def models(state: State, name: str) -> dict[str, str] | None:
+    """Claude Code's table for the account: model setting -> real model. None before the first usage check."""
+    raw = state.get_meta(f"{MODELS}:{name}")
+    return json.loads(raw) if raw else None
+
+
+def _family(model: str) -> str | None:
+    found = FAMILY.search(model.lower())
+    return found.group(1) if found else None
+
+
+def families(state: State, name: str, model: str) -> set[str] | None:
+    """The model families that a session with this model setting uses on the account, such as {"fable"}; None
+    when vahtovik cannot tell, and then every limit counts for the session. Claude Code resolves the setting: a
+    setting, or a real model's name, that its table does not have gets one warning in the journal."""
+    table = models(state, name)
+    if table is None:
+        return None  # no answer from Claude Code yet
+    key, found = setting(model), set()
+    for part in BOTH.get(key, (key,)):
+        real = table.get(part) or (part if part in table.values() else None)
+        family = _family(real) if real else None
+        if family is None:
+            _warn_unlisted(state, name, model)
+            return None
+        found.add(family)
+    return found
+
+
+def _warn_unlisted(state: State, name: str, model: str) -> None:
+    warned = json.loads(state.get_meta(UNLISTED) or "[]")
+    if setting(model) in warned:
+        return
+    state.set_meta(UNLISTED, json.dumps([*warned, setting(model)]))
+    log.warning("Claude accounts: Claude Code does not list the model setting `%s` (account %s), so vahtovik cannot "
+                "tell which model such sessions use: every limit of an account counts for them", model, name)
+
+
+def applies(state: State, name: str, meter, found: set[str] | None) -> bool:
+    """Whether the limit counts for a session that uses these model families on the account (families)."""
+    if not meter.model or found is None:
+        return True  # a limit for every model, or a session whose model vahtovik cannot tell
+    words = re.findall(r"[a-z]+", meter.model.lower())  # Claude's label: "Fable", "Fable 5"
+    known = {_family(real) for real in (models(state, name) or {}).values()}
+    return not words or words[0] not in known or words[0] in found  # a label of no known family counts for all
+
+
+def level(cfg: Config, state: State, name: str, model: str | None = None, now: datetime | None = None) -> float | None:
+    """How full the account is for a session with this model setting: the highest, in percent, of the limits that
+    count for it, at the account's last usage check. Without a model: the highest of all its limits. A limit that
+    has reset since the check counts as empty. None when there are no fresh numbers, as after its login ended."""
     from . import usage_limits  # usage_limits needs claude_session, which needs this module
 
     now = now or datetime.now(timezone.utc)
     found = usage_limits.last(state, name)
     if not found or not found[1] or now - found[0] > max(STALE, 3 * cfg.usage.every):
         return None
+    uses = families(state, name, model) if model else None
     percents = [0.0]
     for meter in found[1]:
+        if model and not applies(state, name, meter, uses):
+            continue
         reset = usage_limits.when(meter.resets_at)
         percents.append(0.0 if reset and reset <= now else meter.percent)
     return max(percents)
@@ -148,7 +214,7 @@ def pick(cfg: Config, state: State, reserve: bool = False, now: datetime | None 
     """The account for a session that starts now, or None when it has to wait. `reserve`: the session is one of
     vahtovik's own or a person opened it, so it may use the last percents of an account."""
     now = now or datetime.now(timezone.utc)
-    levels = {name: level(cfg, state, name, now) for name in usable(cfg) if not held(state, name, now)}
+    levels = {name: level(cfg, state, name, now=now) for name in usable(cfg) if not held(state, name, now)}
     free = [name for name, percent in levels.items() if percent is None or percent < cfg.usage.switch_at]
     before = current(state)
     if before in free:

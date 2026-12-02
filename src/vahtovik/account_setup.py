@@ -130,7 +130,7 @@ def describe(cfg: Config, state: State, claude: Claude, name: str, status: dict 
     lines.append("  token: " + ("saved" if accounts.token(cfg, name) else
                                 f"none, so no session runs on it; run `vahtovik account add {name}`"))
     found = usage_limits.last(state, name)
-    if found and found[1] and accounts.level(cfg, state, name, now) is not None:
+    if found and found[1] and accounts.level(cfg, state, name, now=now) is not None:
         lines.append("  usage: " + "; ".join(f"{m.name.removeprefix('the ')} {round(m.percent)}%, "
                                              f"{usage_limits.resets(m, now)}" for m in found[1]))
     else:
