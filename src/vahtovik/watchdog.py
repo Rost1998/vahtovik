@@ -135,17 +135,18 @@ def check(cfg: Config, state: State, tmux: Tmux, claude: Claude, run_id: str | N
     sessions = sessions_to_check(cfg, state, tmux, claude)
     if not sessions:
         return
-    waits = accounts.waits(cfg, state, reserve=True)
+    settings = cfg.stage("watchdog")
+    waits = accounts.waits(cfg, state, True, settings.model)
     if waits:
         log.warning("Watchdog: Skipped a check of %s: %s", plural(len(sessions), "session"), waits)
         return
-    account = accounts.pick(cfg, state, reserve=True) if cfg.claude.auth == "subscription" else None
+    account = accounts.pick(cfg, state, True, settings.model) if cfg.claude.auth == "subscription" else None
     skill = knowledge.watchdog_skill(cfg)
     screens = {str(s["id"]): s for s in skill.meta.get("screens") or []}
     workdir = cfg.data_dir / "watchdog"
     workdir.mkdir(parents=True, exist_ok=True)
     spec = SessionSpec(
-        stage="watchdog", workdir=workdir, settings=cfg.stage("watchdog"), schema=load_schema("watchdog"),
+        stage="watchdog", workdir=workdir, settings=settings, schema=load_schema("watchdog"),
         system_prompt=skill.body, mode="throwaway", scope="watchdog", account=account,
         prompt=render("watchdog.md", now=human(), example=sessions[0].name,
                       sessions="\n\n".join(_facts(cfg, state, tmux, claude, s) for s in sessions),

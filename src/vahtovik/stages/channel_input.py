@@ -228,14 +228,15 @@ def answer(cfg: Config, state: State, claude: Claude, channel: Channel, run_id: 
     env = {"VAHTOVIK_CHANNEL": channel.name, "VAHTOVIK_RUN": run_id}
     if channel.input.roles is not None:
         env[SCOPE_ENV] = ",".join(channel.input.roles)
+    settings = cfg.stage("input")
     spec = SessionSpec(
-        stage="input", workdir=cfg.root, settings=cfg.stage("input"), schema=load_schema("channel"),
+        stage="input", workdir=cfg.root, settings=settings, schema=load_schema("channel"),
         prompt=render("channel_turn.md", channel=channel.name, run_id=run_id, now=human(),
                       channel_skill=cfg.skills_dir / CHANNEL_SKILL, format_rules=rules,
                       limits=_limits_text(cfg, channel), history=history, messages=_messages_text(rows)),
         mode=mode, session_id=session_id, name=f"vahtovik channel {channel.name}", env=env, scope=channel.name,
         guard=channel.name if channel.input.limited else None,
-        account=accounts.pick(cfg, state, reserve=True) if cfg.claude.auth == "subscription" else None,
+        account=accounts.pick(cfg, state, True, settings.model) if cfg.claude.auth == "subscription" else None,
     )
     log.info("%s: Started answering %s, %s session %s%s", channel.name, plural(len(ids), "message"),
              "resumed" if mode == "resume" else "new", session_id[:8], why)

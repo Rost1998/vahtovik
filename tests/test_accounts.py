@@ -1,11 +1,12 @@
 import json
 import shutil
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from conftest import artifact, give, monitor_answer, run_turns, turn_answer, until, work_log
+from conftest import ROLE, artifact, give, monitor_answer, run_turns, turn_answer, until, work_log
 
-from vahtovik import accounts, cli, usage_limits, watchdog
+from vahtovik import accounts, cli, usage_limits, watchdog, workers
 from vahtovik import config as config_mod
 from vahtovik.config import ConfigError
 from vahtovik.stages import monitor
@@ -114,7 +115,8 @@ def test_a_session_runs_in_its_accounts_folder_with_its_token(project, monkeypat
     row = state.active_worker("r1", "g")
     # The conversation is in the folder that all accounts share; the account's folder only links to it.
     assert claude.session_file(row["session_id"]).is_relative_to(project.tmp / "claude-home" / "projects")
-    assert state.window_record(row["id"])["account"] == "main"
+    record = state.window_record(row["id"])
+    assert record["account"] == "main" and record["model"] == "opus"  # what the session in the window runs with
 
 
 def test_a_worker_resumes_its_conversation_under_another_account(project):
@@ -146,6 +148,88 @@ def test_new_work_stays_on_the_current_account_until_it_reaches_the_line(project
     cfg, state, _ = _checked(project, main=30, work=97)
     assert accounts.pick(cfg, state) == "main" and accounts.current(state) == "main"
     assert "new sessions use account main now (30%); account work is at 97%" in caplog.text
+
+
+def _both(project, main: dict, work: dict):
+    """Two accounts with these usage answers, checked now. Returns (cfg, state)."""
+    project.account("main", usage=main)
+    project.account("work", usage=work)
+    cfg, state, _ = _checked(project)
+    return cfg, state
+
+
+def test_a_fable_limit_at_the_line_sends_only_fable_sessions_elsewhere(project, caplog):
+    cfg, state = _both(project, _usage(10, Fable=98), _usage(20, Fable=30))
+    assert accounts.pick(cfg, state, model="opus") == "main"  # for Opus it is the freer one
+    assert accounts.pick(cfg, state, model="fable") == "work"
+    assert accounts.pick(cfg, state, model="opus") == "main" and accounts.pick(cfg, state, model="sonnet") == "main"
+    assert accounts.currents(state) == {"opus": "main", "fable": "work", "sonnet": "main"}
+    assert accounts.use_note(state, "main") == "new sessions on opus, sonnet use it"
+    assert accounts.use_note(state, "work") == "new sessions on fable use it"
+
+    cfg, state = _both(project, _usage(10, Fable=5), _usage(20, Fable=30))  # the Fable limit of `main` reset
+    assert accounts.pick(cfg, state, model="fable") == "work"  # no change without need
+    cfg, state = _both(project, _usage(10, Fable=5), _usage(20, Fable=97))
+    assert accounts.pick(cfg, state, model="fable") == "main" and accounts.pick(cfg, state, model="opus") == "main"
+    assert "new sessions on `fable` use account main now (10%); account work is at 97% for them" in caplog.text
+
+
+def test_fable_work_waits_when_no_account_has_free_fable_and_opus_work_does_not(project):
+    cfg, state = _both(project, _usage(10, Fable=98), _usage(20, Fable=99))
+    assert accounts.pick(cfg, state, model="fable") is None
+    assert accounts.waits(cfg, state, model="fable") == \
+        "every Claude account is at 97% or more for them, or rests after a limit"
+    assert accounts.waits(cfg, state, model="opus") is None and accounts.pick(cfg, state, model="opus") == "main"
+    assert accounts.pick(cfg, state, reserve=True, model="fable") == "main"  # the reserve is per model too
+    cfg, state = _both(project, _usage(10, Fable=100), _usage(20, Fable=100))
+    assert accounts.pick(cfg, state, reserve=True, model="fable") is None
+    assert accounts.pick(cfg, state, reserve=True, model="opus") == "main"
+
+
+def test_a_fable_session_also_leaves_at_a_limit_for_all_models(project):
+    cfg, state = _both(project, _usage(10, Fable=20), _usage(20, Fable=30))
+    assert accounts.pick(cfg, state, model="fable") == "main"
+    cfg, state = _both(project, _usage(98, Fable=20), _usage(20, Fable=30))
+    assert accounts.pick(cfg, state, model="fable") == "work" and accounts.pick(cfg, state, model="opus") == "work"
+
+
+def test_nothing_moves_when_vahtovik_starts_to_keep_an_account_per_model_setting(project):
+    cfg, state = _both(project, _usage(10), _usage(20))
+    state.set_meta(accounts.CURRENT, "work")  # the one account for all sessions, as vahtovik kept it before
+    assert accounts.pick(cfg, state, model="opus") == "work"  # not the freer `main`: nothing moves at the update
+    assert accounts.currents(state) == {"opus": "work"}
+
+
+def test_a_fable_worker_waits_while_an_opus_worker_starts_in_the_same_run(project, caplog):
+    project.role("r2", ROLE.replace("effort: xhigh", "effort: xhigh\nmodel: fable"))
+    project.account("main", usage=_usage(10, Fable=98))
+    cfg, state, _ = _checked(project)
+    give(project, artifact("a1", "g"))
+    fable = workers.create(cfg, state, "r2", "h", "H", "person")
+    assert cli.main(["tell", "r2/h", "--message", "Do it."]) == 0
+    project.queue(monitor_answer(), monitor_answer(), turn_answer([work_log()]))
+    assert cli.main(["run", "--force"]) == 0
+    until(lambda: len(project.calls()) == 3)  # two monitoring sessions on Opus, and the Opus worker's turn
+    cfg, state, _ = project.load()
+    assert state.latest_turn(state.active_worker("r1", "g")["id"]) is not None
+    assert state.latest_turn(fable["id"]) is None  # it waits, and is not failed
+    assert [m["attempts"] for m in state.pending_messages(fable["id"], 3)] == [0]
+    assert "Claude accounts: new work waits for sessions on `fable`: every Claude account is at 97%" in caplog.text
+    notice, = [r["body"] for r in state.rows("SELECT body FROM deliveries WHERE subject = 'Claude accounts'")]
+    assert notice.splitlines()[:2] == [
+        "New work waits for sessions on `fable`: every Claude account is at 97% or more for them, or rests after a "
+        "limit.", notice.splitlines()[1]]
+    assert notice.splitlines()[1].startswith("- main: the weekly Fable limit is at 98%, resets ")
+    assert cli.main(["status"]) == 0
+
+    project.account("main", usage=_usage(10, Fable=40))
+    cfg, state, _ = _checked(project)
+    watchdog.check(cfg, state, Tmux(cfg), project.load()[2], "r2")  # closes the Opus worker's done window
+    project.queue(turn_answer([work_log()]))
+    time.sleep(1.1)  # a run's id is its start time, to the second
+    assert cli.main(["run", "--stage", "workers"]) == 0
+    until(lambda: state.latest_turn(fable["id"]) is not None)
+    assert "Claude accounts: new work on `fable` starts again, on account main" in caplog.text
 
 
 def test_the_last_percents_are_a_reserve_for_vahtoviks_own_sessions(project):
@@ -206,14 +290,15 @@ def test_work_waits_when_every_account_is_at_the_line_and_is_not_failed(project,
     assert state.latest_turn(row["id"]) is None
     assert [a["attempts"] for a in state.pending_artifacts(row["id"], 3)] == [0]
     assert state.source_last_run("p1", "src-a") is None  # still due
-    assert caplog.text.count("Claude accounts: new work waits: every Claude account is at 97% or more") == 1
+    assert caplog.text.count("Claude accounts: new work waits for sessions on `opus`: every Claude account is at "
+                             "97% or more for them") == 1
     assert cli.main(["run", "--force"]) == 0
     assert caplog.text.count("Claude accounts: new work waits") == 1  # one line, not one per run
 
     _checked(project, main=10)
     project.queue(monitor_answer(), monitor_answer(), turn_answer([work_log()]))
     assert cli.main(["run", "--force"]) == 0
-    assert "Claude accounts: new work starts again, on account main" in caplog.text
+    assert "Claude accounts: new work on `opus` starts again, on account main" in caplog.text
     until(lambda: len(project.calls()) == 3)  # two monitoring sessions, and the turn in its window
 
 
@@ -285,7 +370,8 @@ def test_status_and_worker_show_show_the_accounts(project, capsys):
     capsys.readouterr()
     cli.main(["status"])
     out = capsys.readouterr().out
-    assert "\nClaude account main (new sessions use it): usage at " in out and "\n  5-hour limit: 42%, resets " in out
+    assert "\nClaude account main (new sessions on opus use it): usage at " in out
+    assert "\n  5-hour limit: 42%, resets " in out
     assert "\nClaude account work (no token, rests after a limit): no usage numbers\n" in out
     cli.main(["worker", "show", "r1/g"])
     assert "; Claude account of its latest window: main; " in capsys.readouterr().out

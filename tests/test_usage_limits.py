@@ -201,8 +201,7 @@ def test_a_run_checks_the_usage_and_status_shows_it(project, usage, capsys):
     capsys.readouterr()
     cli.main(["status"])
     out = capsys.readouterr().out
-    assert re.search(r"Claude account main \(new sessions use it\): usage at .*:\n"
-                     r"  5-hour limit: 82%, resets (today|tomorrow) at ", out)
+    assert re.search(r"Claude account main: usage at .*:\n  5-hour limit: 82%, resets (today|tomorrow) at ", out)
     assert "\n  weekly limit for all models: 7%, resets on " in out
     assert "\nNew work starts on an account below 97%; usage warnings at: 80, 90, 95, 99\n" in out
 

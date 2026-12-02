@@ -40,7 +40,6 @@ def run(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str,
         log.error("Skipped worker turns: tmux is not installed")
         return []
     started, held = [], 0
-    no_account = accounts.waits(cfg, state)  # new work waits; a message still goes into an open window
     for worker_id in state.pending_workers(MAX_ATTEMPTS, roles):
         row = state.worker(worker_id)
         if row["role"] not in cfg.roles:
@@ -51,8 +50,8 @@ def run(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str,
                 log.warning("%s: Skipped turn: its session window is open; a later run will start it",
                             workers.label(row))
             continue
-        if no_account:
-            continue
+        if _no_account(cfg, state, row):
+            continue  # its turn waits; a message still went into an open window above
         if state.working_turns() >= cfg.claude.parallel_turns:
             held += 1
             continue
@@ -68,6 +67,19 @@ def run(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str,
     return started
 
 
+def _no_account(cfg: Config, state: State, row) -> str | None:
+    """Why no Claude account can take a session of the worker's model now, or None when one can."""
+    return accounts.waits(cfg, state, model=workers.settings_of(cfg, row).model)
+
+
+def models_due(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = None) -> list[str]:
+    """The model settings of the workers that wait for a turn in a new window."""
+    open_windows = {w.worker for w in tmux.windows()}
+    rows = [state.worker(worker_id) for worker_id in state.pending_workers(MAX_ATTEMPTS, roles)]
+    return [workers.settings_of(cfg, row).model for row in rows
+            if row["role"] in cfg.roles and row["id"] not in open_windows]
+
+
 def _waits(state: State, row) -> bool:
     """Whether the worker waits for a turn for more than messages: new artifacts, or a due scheduled turn."""
     return bool(state.pending_artifacts(row["id"], MAX_ATTEMPTS)) or (
@@ -79,7 +91,6 @@ def can_start(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = N
     if not Tmux.installed():
         return False
     open_windows = {w.worker: w for w in tmux.windows()}
-    no_account = accounts.waits(cfg, state)
     for worker_id in state.pending_workers(MAX_ATTEMPTS, roles):
         row = state.worker(worker_id)
         if row["role"] not in cfg.roles:
@@ -88,7 +99,8 @@ def can_start(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = N
         if window:
             if inbox.typed_text(cfg, state, row, window):
                 return True
-        elif not no_account and state.working_turns() < cfg.claude.parallel_turns and not workers.is_busy(cfg, row):
+        elif state.working_turns() < cfg.claude.parallel_turns and not workers.is_busy(cfg, row) \
+                and not _no_account(cfg, state, row):
             return True
     return False
 
@@ -100,8 +112,8 @@ def _artifacts_text(rows) -> str:
 
 def turn(cfg: Config, state: State, claude: Claude, tmux: Tmux, row, run_id: str) -> str | None:
     """Start the worker's turn in a session window. Returns the turn's id, or None if the window did not start."""
-    if accounts.waits(cfg, state):
-        return None  # no Claude account can take new work now: the turn waits, and is not a failed one
+    if _no_account(cfg, state, row):
+        return None  # no Claude account can take its session now: the turn waits, and is not a failed one
     pending = state.pending_artifacts(row["id"], MAX_ATTEMPTS)
     messages = state.pending_messages(row["id"], MAX_ATTEMPTS)
     ids, message_ids = [r["id"] for r in pending], [m["id"] for m in messages]

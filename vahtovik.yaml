@@ -30,8 +30,9 @@ watchdog:                     # looks after the worker windows at the start of a
 usage:                        # the usage limits of the Claude accounts (see README, Usage limits)
   every: 10m                  # how often vahtovik asks Claude Code for the usage of each account; 0: never
   warn_at: [80, 90, 95, 99]   # one warning at each percent of a limit, until the limit resets
-  switch_at: 97               # new work starts only on an account below this percent; the rest, up to 100, is a
-                              # reserve for vahtovik's own sessions: channel answers and the watchdog
+  switch_at: 97               # new work starts only on an account below this percent, of the limits that count
+                              # for the session's model; the rest, up to 100, is a reserve for vahtovik's own
+                              # sessions: channel answers and the watchdog
 
 notices: [local-log]          # where the watchdog's notices and the usage warnings go;
                               # without this line: every input channel that is not limited

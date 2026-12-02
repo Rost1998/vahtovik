@@ -364,20 +364,21 @@ def has_changes(cfg: Config, row) -> bool:
 def spec_for(cfg: Config, claude: Claude, state: State, row, force_new: bool = False,
              reserve: bool = False) -> tuple[SessionSpec, str | None]:
     """Prepare the worker's folder and build its session spec. Returns (spec, note for the prompt or None). The
-    session gets the Claude account that accounts.pick gives; `reserve`: a person asked for the session. Raises
-    accounts.Waits when no account can take it now."""
-    account = None
+    session gets the Claude account that accounts.pick gives for its model; `reserve`: a person asked for the
+    session. Raises accounts.Waits when no account can take it now."""
+    settings, account = settings_of(cfg, row), None
     if cfg.claude.auth == "subscription":
-        account = accounts.pick(cfg, state, reserve)
+        account = accounts.pick(cfg, state, reserve, settings.model)
         if account is None:
-            raise accounts.Waits(accounts.waits(cfg, state, reserve) or "no Claude account can take the session")
+            raise accounts.Waits(f"sessions on `{accounts.setting(settings.model)}` wait: "
+                                 + (accounts.waits(cfg, state, reserve, settings.model) or "no Claude account"))
     found = prepare(cfg, state, row)
     stored = row["session_id"]
     spec = SessionSpec(
         stage="worker",
         workdir=folder(cfg, row),
         prompt="",
-        settings=settings_of(cfg, row),
+        settings=settings,
         env=env(cfg, row, found),
         scope=label(row),
         account=account,

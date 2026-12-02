@@ -135,7 +135,7 @@ def describe(cfg: Config, state: State, claude: Claude, name: str, status: dict 
                                              f"{usage_limits.resets(m, now)}" for m in found[1]))
     else:
         lines.append("  usage: no numbers")
-    notes = ["new sessions use it"] if accounts.current(state) == name else []
+    notes = [note] if (note := accounts.use_note(state, name)) else []
     notes += ["it rests after a limit"] if accounts.held(state, name, now) else []
     return lines + ([f"  now: {', '.join(notes)}"] if notes else [])
 
@@ -150,8 +150,7 @@ def remove(cfg: Config, state: State, name: str) -> list[str]:
         link.unlink()  # never follow it
     shutil.rmtree(folder)
     token_file.unlink(missing_ok=True)
-    if accounts.current(state) == name:
-        state.set_meta(accounts.CURRENT, "")
+    accounts.forget(state, name)
     log.info("Claude accounts: account %s removed", name)
     left = accounts.names(cfg)
     return [f"Removed the account {name}: its folder {folder} and its token. The conversations stay.",

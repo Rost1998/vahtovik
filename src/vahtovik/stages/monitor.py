@@ -124,13 +124,14 @@ def run(cfg: Config, state: State, claude: Claude, poller: Poller, run_id: str, 
             recent="\n".join(f"- `{r['id']}`: {r['title']}" for r in recent) or "- none yet",
             collect=collect,
         )
+        settings = cfg.stage("monitor", poller)
         spec = SessionSpec(
-            stage="monitor", workdir=workdir, prompt=prompt, settings=cfg.stage("monitor", poller),
+            stage="monitor", workdir=workdir, prompt=prompt, settings=settings,
             schema=schema(poller), system_prompt=rules_skill.body, mode="throwaway",
             env={**knowledge.session_env(cfg, found, source.credentials),
                  "VAHTOVIK_POLLER": poller.name, "VAHTOVIK_SOURCE": source.id, "VAHTOVIK_RUN": run_id},
             scope=scope, add_dirs=[links],
-            account=accounts.pick(cfg, state) if cfg.claude.auth == "subscription" else None,
+            account=accounts.pick(cfg, state, model=settings.model) if cfg.claude.auth == "subscription" else None,
         )
         log.info("%s: Started monitoring (%s)%s", scope, skill.name, found_by_script)
         result = account_moves.run_session(cfg, state, claude, spec, raw_dir)

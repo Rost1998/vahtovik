@@ -15,9 +15,10 @@ model from the session's model setting, as Claude Code resolves it for the accou
 
 Which account a session gets (pick):
 
-- New work, a worker turn or a monitoring session, starts only on an account below `usage.switch_at` percent.
-  vahtovik stays on the current account until it reaches that line, since a change of account loses Claude's
-  prompt cache; then it takes the account with the most free usage. When every account is at the line, work waits.
+- New work, a worker turn or a monitoring session, starts only on an account below `usage.switch_at` percent,
+  for the session's model. vahtovik keeps a current account per model setting, and stays on it until it reaches
+  that line, since a change of account loses Claude's prompt cache; then it takes the account with the most free
+  usage. When every account is at the line for a model, work on that model waits.
 - vahtovik's own sessions, channel answers and the watchdog, and a session that a person opens, take the same
   account; when none is below the line, they take one below 100 percent: the reserve.
 - An account without usage numbers counts as free, until a session on it hits the limit (hold).
@@ -39,7 +40,8 @@ from .util import utc_iso
 log = logging.getLogger(__name__)
 
 TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
-CURRENT = "account_current"  # the state key of the account that new sessions get
+CURRENT = "account_current"  # the state key of the one account for all sessions, from before one per model setting
+CURRENTS = "account_currents"  # the state key of the account that new sessions get, per model setting
 WAITING = "accounts_waiting"  # the state key of why new work waits now
 MODELS = "account_models"  # the state key, with the account, of Claude Code's table: model setting -> real model
 UNLISTED = "models_unlisted"  # the state key of the model settings that the journal has a warning about
@@ -206,26 +208,59 @@ def held(state: State, name: str, now: datetime | None = None) -> bool:
     return bool(until) and datetime.fromisoformat(until) > (now or datetime.now(timezone.utc))
 
 
-def current(state: State) -> str | None:
-    return state.get_meta(CURRENT) or None
+def currents(state: State) -> dict[str, str]:
+    """Model setting -> the account that new sessions with that setting use."""
+    return json.loads(state.get_meta(CURRENTS) or "{}")
 
 
-def pick(cfg: Config, state: State, reserve: bool = False, now: datetime | None = None) -> str | None:
-    """The account for a session that starts now, or None when it has to wait. `reserve`: the session is one of
-    vahtovik's own or a person opened it, so it may use the last percents of an account."""
+def current(state: State, model: str | None = None) -> str | None:
+    """The account that new sessions with this model setting use. A setting that has none yet starts from the one
+    account that all sessions used before vahtovik kept an account per setting, so nothing moved at that change."""
+    return (currents(state).get(setting(model)) if model else None) or state.get_meta(CURRENT) or None
+
+
+def use_note(state: State, name: str) -> str | None:
+    """Which new sessions the account gets, for people: "new sessions on opus, sonnet use it"."""
+    found = sorted(model for model, account in currents(state).items() if account == name)
+    if found:
+        return f"new sessions on {', '.join(found)} use it"
+    return "new sessions use it" if not currents(state) and state.get_meta(CURRENT) == name else None
+
+
+def forget(state: State, name: str) -> None:
+    """The account is gone: no session's choice names it any more."""
+    state.set_meta(CURRENTS, json.dumps({m: a for m, a in currents(state).items() if a != name}))
+    if state.get_meta(CURRENT) == name:
+        state.set_meta(CURRENT, "")
+
+
+def _set_current(state: State, model: str | None, name: str) -> None:
+    if model:
+        state.set_meta(CURRENTS, json.dumps({**currents(state), setting(model): name}))
+    else:
+        state.set_meta(CURRENT, name)
+
+
+def pick(cfg: Config, state: State, reserve: bool = False, model: str | None = None,
+         now: datetime | None = None) -> str | None:
+    """The account for a session with this model setting that starts now, or None when it has to wait. `reserve`:
+    the session is one of vahtovik's own or a person opened it, so it may use the last percents of an account."""
     now = now or datetime.now(timezone.utc)
-    levels = {name: level(cfg, state, name, now=now) for name in usable(cfg) if not held(state, name, now)}
+    levels = {name: level(cfg, state, name, model, now) for name in usable(cfg) if not held(state, name, now)}
     free = [name for name, percent in levels.items() if percent is None or percent < cfg.usage.switch_at]
-    before = current(state)
+    before = current(state, model)
     if before in free:
+        if model and currents(state).get(setting(model)) != before:
+            _set_current(state, model, before)  # from now on this setting keeps its own account
         return before
     if free:
         best = min(free, key=lambda name: (levels[name] is None, levels[name] or 0, name))
-        state.set_meta(CURRENT, best)
+        _set_current(state, model, best)
         if before:
-            log.warning("Claude accounts: new sessions use account %s now (%s); account %s %s", best,
-                        describe(levels[best]), before,
-                        f"is at {describe(levels[before])}" if before in levels else "rests after a limit, or is gone")
+            of, them = (f" on `{setting(model)}`", " for them") if model else ("", "")
+            log.warning("Claude accounts: new sessions%s use account %s now (%s); account %s %s", of, best,
+                        describe(levels[best]), before, f"is at {describe(levels[before])}{them}"
+                        if before in levels else "rests after a limit, or is gone")
         return best
     if reserve:
         left = [name for name, percent in levels.items() if percent is not None and percent < 100]
@@ -238,13 +273,13 @@ def describe(percent: float | None) -> str:
     return "usage unknown" if percent is None else f"{round(percent)}%"
 
 
-def waits(cfg: Config, state: State, reserve: bool = False) -> str | None:
-    """Why a session cannot start now, or None when it can."""
+def waits(cfg: Config, state: State, reserve: bool = False, model: str | None = None) -> str | None:
+    """Why a session with this model setting cannot start now, or None when it can."""
     if cfg.claude.auth != "subscription":
         return None
     if not usable(cfg):
         return f"no Claude account: run `{ADD}`"
-    if pick(cfg, state, reserve) is None:
+    if pick(cfg, state, reserve, model) is None:
         line = 100 if reserve else cfg.usage.switch_at
-        return f"every Claude account is at {line}% or more, or rests after a limit"
+        return f"every Claude account is at {line}% or more{' for them' if model else ''}, or rests after a limit"
     return None

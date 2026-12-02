@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS cost_points (
     session_id TEXT, total_usd REAL, at TEXT, PRIMARY KEY (session_id, total_usd));
 CREATE TABLE IF NOT EXISTS windows (
     worker TEXT PRIMARY KEY, purpose TEXT, turn_id TEXT, started_at TEXT, ended_at TEXT, exit_code INTEGER,
-    exit_screen TEXT, checked_at TEXT, account TEXT, failure TEXT);
+    exit_screen TEXT, checked_at TEXT, account TEXT, failure TEXT, model TEXT);
 CREATE TABLE IF NOT EXISTS deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, subject TEXT, body TEXT, origin TEXT, about TEXT,
     status TEXT, attempts INTEGER DEFAULT 0, last_error TEXT, external_id TEXT, created_at TEXT, updated_at TEXT,
@@ -85,7 +85,7 @@ class State:
         if self._has_report_back():
             self._report_back_to_watches()
         self._add_worker_settings()
-        for column in ("account", "failure"):  # from before sessions ran on a Claude account of the pool
+        for column in ("account", "failure", "model"):  # from before sessions ran on a Claude account of the pool
             self._add_column("windows", column)
         self.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', ?)", SCHEMA_VERSION)
 
@@ -536,9 +536,11 @@ class State:
 
     # session windows (see windows.py)
 
-    def window_started(self, worker_id: str, purpose: str, turn_id: str | None, account: str | None = None) -> None:
-        self.execute("INSERT OR REPLACE INTO windows (worker, purpose, turn_id, started_at, account) "
-                     "VALUES (?, ?, ?, ?, ?)", worker_id, purpose, turn_id, utc_iso(), account)
+    def window_started(self, worker_id: str, purpose: str, turn_id: str | None, account: str | None = None,
+                       model: str | None = None) -> None:
+        """`account` and `model`: the Claude account and the model setting that the session in the window runs with."""
+        self.execute("INSERT OR REPLACE INTO windows (worker, purpose, turn_id, started_at, account, model) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", worker_id, purpose, turn_id, utc_iso(), account, model)
 
     def window_ended(self, worker_id: str, exit_code: int, screen: str) -> None:
         self.execute("UPDATE windows SET ended_at = ?, exit_code = ?, exit_screen = ? WHERE worker = ?",

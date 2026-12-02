@@ -109,26 +109,33 @@ def _run(cfg: Config, state: State, args, run_id: str) -> int:
     usage_limits.check(cfg, state, claude, args.dry_run)  # once usage.every has passed
     usage_limits.check_logins(cfg, state, claude, args.dry_run)
     account_moves.move_workers(cfg, state, tmux, claude)  # off the Claude accounts that are full
-    work_waits = account_moves.announce(cfg, state, args.dry_run)  # no Claude account can take new work now
     _watchdog(cfg, state, tmux, claude, run_id)
     now = datetime.now(timezone.utc)
     pollers = [cfg.poller(args.poller)] if args.poller else [p for p in cfg.pollers.values() if p.enabled]
     roles = list(pollers[0].roles) if args.poller else None  # --poller: only the turns of its roles' workers
     sources = {p.name: _due_sources(state, p, now, args.force) for p in pollers} \
-        if args.stage in (None, "monitor") and not work_waits else {}
+        if args.stage in (None, "monitor") else {}
+    # Work waits when no Claude account can take a session of its model: per poller and per worker.
+    models = [cfg.stage("monitor", p).model for p in pollers if sources.get(p.name)]
+    models += worker_turn.models_due(cfg, state, tmux, roles) if args.stage in (None, "workers") else []
+    account_moves.announce(cfg, state, tmux, models, args.dry_run)
+    sources = {p.name: found for p in pollers if (found := sources.get(p.name))
+               and not accounts.waits(cfg, state, model=cfg.stage("monitor", p).model)}
     due = [p for p in pollers if sources.get(p.name)]
     # Reading the channels comes before the run's first line: a read that finds nothing writes no line.
     reading = args.stage in (None, "input") and not args.poller
     for channel in channel_input.due(cfg, state, now, args.force) if reading else []:
         channel_input.receive(cfg, state, channel)
     # vahtovik's own sessions may use the last percents of an account
-    inputs = channel_input.waiting(cfg, state) if reading and not accounts.waits(cfg, state, reserve=True) else []
+    inputs = channel_input.waiting(cfg, state) if reading and not accounts.waits(
+        cfg, state, True, cfg.stage("input").model) else []
     # Turns start at every run, not only when a poller is due: workers left over by an earlier run
     # (claude.parallel_turns, or an open window) start as soon as they can.
     turns_wait = args.stage in (None, "workers") and worker_turn.can_start(cfg, state, tmux, roles)
     retry = args.stage in (None, "deliver") and bool(state.retryable_deliveries(delivery.MAX_ATTEMPTS))
     if not inputs and not due and not turns_wait and not retry:
-        log.info("Nothing due: %s", f"new work waits: {work_waits}" if work_waits
+        waits = account_moves.waiting_text(state)
+        log.info("Nothing due: %s", f"new work waits for {'; '.join(waits)}" if waits
                  else _nothing_due(cfg, state, pollers, now, args.stage, roles))
         return 0
     flags = [name for name, on in (("forced", args.force), ("dry run", args.dry_run)) if on]
@@ -460,7 +467,7 @@ def _inputs(cfg: Config, state: State, verbose: bool = False) -> list[str]:
 
 
 def _usage(cfg: Config, state: State) -> list[str]:
-    """Each Claude account: whether new sessions use it, its usage limits at its last check, and the error of a
+    """Each Claude account: which new sessions use it, its usage limits at its last check, and the error of a
     check that fails now."""
     if cfg.claude.auth != "subscription":
         return []
@@ -468,9 +475,9 @@ def _usage(cfg: Config, state: State) -> list[str]:
     if not names:
         return [f"Claude accounts: none; run `{accounts.ADD}`", ""]
     warn = ", ".join(map(str, cfg.usage.warn_at)) if cfg.usage.every else "off"
-    lines, current = [], accounts.current(state)
+    lines = []
     for account in names:
-        notes = ["new sessions use it"] if account == current else []
+        notes = [note] if (note := accounts.use_note(state, account)) else []
         notes += [] if accounts.token(cfg, account) else ["no token"]
         notes += ["rests after a limit"] if accounts.held(state, account, now) else []
         head = f"Claude account {account}" + (f" ({', '.join(notes)})" if notes else "")
@@ -486,8 +493,7 @@ def _usage(cfg: Config, state: State) -> list[str]:
         if error:
             lines.append(f"  the last usage check failed: {error}")
     lines.append(f"New work starts on an account below {cfg.usage.switch_at}%; usage warnings at: {warn}")
-    waits = accounts.waits(cfg, state)
-    return lines + ([f"New work waits: {waits}"] if waits else []) + [""]
+    return lines + [f"New work waits for {text}" for text in account_moves.waiting_text(state)] + [""]
 
 
 def _limits(settings) -> str:

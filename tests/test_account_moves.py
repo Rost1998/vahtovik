@@ -2,9 +2,9 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from conftest import LOGIN, artifact, give, monitor_answer, turn_answer, until, watchdog_answer, work_log
+from conftest import LOGIN, ROLE, artifact, give, monitor_answer, turn_answer, until, watchdog_answer, work_log
 
-from vahtovik import account_moves, accounts, cli, usage_limits, watchdog, workers
+from vahtovik import account_moves, accounts, cli, usage_limits, watchdog, windows, workers
 from vahtovik.stages import monitor, worker_turn
 from vahtovik.tmux import Tmux, Window
 
@@ -16,10 +16,14 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _usage(percent: float) -> dict:
+def _usage(percent: float, **models: float) -> dict:
+    """An account's usage: its 5-hour limit at `percent`, and the weekly limit of each model named."""
     return {"rate_limits_available": True, "rate_limits": {"limits": [
         {"kind": "session", "percent": percent, "resets_at": (now() + timedelta(hours=3)).isoformat(),
-         "scope": None}]}}
+         "scope": None},
+        *({"kind": "weekly_scoped", "percent": value, "resets_at": (now() + timedelta(days=6)).isoformat(),
+           "scope": {"model": {"id": None, "display_name": label}, "surface": None}}
+          for label, value in models.items())]}}
 
 
 def _set(project, **percents) -> None:
@@ -117,6 +121,48 @@ def test_without_usage_numbers_claude_codes_word_counts(project, caplog, error, 
     assert accounts.held(state, "main") and accounts.pick(cfg, state) == "work" and line in caplog.text
 
 
+def test_a_full_fable_limit_moves_a_fable_worker_and_leaves_an_opus_worker(project):
+    cfg, state, claude, tmux, row, turn_id = _working(project, {"hang": True})  # a worker on Opus
+    project.account("main", usage=_usage(10, Fable=100))
+    _checked(project)
+    assert account_moves.move_workers(cfg, state, tmux, claude) == 0 and len(project.calls()) == 1
+    tmux.close(tmux.window(row["id"]).id)
+    until(lambda: not workers.is_busy(cfg, row))
+
+    project.role("r1", ROLE.replace("effort: xhigh", "effort: xhigh\nmodel: fable"))  # now its sessions use Fable
+    project.account("main", usage=_usage(10, Fable=20))
+    project.account("work", usage=_usage(30, Fable=20))
+    cfg, state, claude = _checked(project)
+    spec, _ = workers.spec_for(cfg, claude, state, state.worker(row["id"]))
+    spec.prompt = "Go on."
+    spec.env["VAHTOVIK_TURN"] = turn_id
+    project.queue({"mode": "interactive", "hang": True})
+    windows.launch(cfg, state, tmux, claude, spec, "turn", turn_id)
+    until(lambda: len(project.calls()) == 2)
+    assert state.window_record(row["id"])["model"] == "fable" and state.window_record(row["id"])["account"] == "main"
+    project.account("main", usage=_usage(10, Fable=100))
+    _checked(project)
+    project.queue(turn_answer([work_log()]))
+    assert account_moves.move_workers(cfg, state, tmux, claude) == 1
+    until(lambda: len(project.calls()) == 3)
+    assert project.calls()[2]["env"]["VAHTOVIK_ACCOUNT"] == "work"
+    until(lambda: state.turn(turn_id)["finished_at"])
+
+
+def test_a_failed_fable_print_session_runs_again_on_an_account_with_free_fable(project):
+    project.poller(interval="1h", roles=["r1"], claude={"model": "fable"},
+                   sources=[{"id": "src-a", "skill": "rss", "params": {"url": "http://a"}}])
+    project.account("main", usage=_usage(10, Fable=20))
+    project.account("work", usage=_usage(30, Fable=20))
+    cfg, state, claude = _checked(project)
+    project.account("main", usage=_usage(10, Fable=100))  # full since the last check
+    project.queue({"mode": "print", "is_error": True, "api_error_status": 429, "result": "You've hit your limit"},
+                  monitor_answer())
+    monitor.run(cfg, state, claude, cfg.poller("p1"), "run1", project.tmp / "raw")
+    assert [c["env"]["VAHTOVIK_ACCOUNT"] for c in project.calls()] == ["main", "work"]
+    assert accounts.currents(state)["fable"] == "work" and state.source_state("p1", "src-a")["last_error"] is None
+
+
 def test_a_done_worker_on_a_full_account_only_has_its_window_closed(project, caplog):
     caplog.set_level(logging.INFO, logger="vahtovik")
     cfg, state, claude, tmux, row, turn_id = _working(project, turn_answer([work_log()]))
@@ -210,7 +256,8 @@ def test_waiting_work_gets_one_notice_and_one_when_it_starts_again(project):
     (subject, body), = _notices(state)
     lines = body.splitlines()
     assert subject == "Claude accounts"
-    assert lines[0] == "New work waits: every Claude account is at 97% or more, or rests after a limit."
+    assert lines[0] == ("New work waits for sessions on `opus`: every Claude account is at 97% or more for them, or "
+                        "rests after a limit.")
     assert lines[1].startswith("- main: the 5-hour limit is at 98%, resets ")
     assert lines[2] == "- work: usage unknown; it rests after a limit"
     assert lines[3].startswith("Worker turns and monitoring start again when an account can take them.")
@@ -218,7 +265,7 @@ def test_waiting_work_gets_one_notice_and_one_when_it_starts_again(project):
     _checked(project, main=5)
     project.queue(monitor_answer(), monitor_answer(), turn_answer([work_log()]))
     assert cli.main(["run", "--force"]) == 0
-    assert _notices(state)[1] == ("Claude accounts", "New work starts again, on account main.")
+    assert _notices(state)[1] == ("Claude accounts", "New work on `opus` starts again, on account main.")
     until(lambda: len(project.calls()) == 3)
 
 
