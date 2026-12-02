@@ -302,7 +302,17 @@ def cmd_memory_remove(args) -> int:
 
 def cmd_account_add(args) -> int:
     cfg, state = _load(who="person")
-    return _print(account_setup.add(cfg, state, Claude(cfg), args.name, args.login, args.token))
+    return _print(account_setup.add(cfg, state, Claude(cfg), args.name, args.login, args.token, args.priority))
+
+
+def cmd_account_set(args) -> int:
+    cfg, state = _load(who="person")
+    return _print(account_setup.set_priority(cfg, state, args.name, args.priority))
+
+
+def cmd_account_mute(args) -> int:
+    cfg, state = _load(who="person")
+    return _print(account_setup.mute(cfg, state, args.name, args.account_command == "mute"))
 
 
 def cmd_account_list(args) -> int:
@@ -477,7 +487,10 @@ def _usage(cfg: Config, state: State) -> list[str]:
     warn = ", ".join(map(str, cfg.usage.warn_at)) if cfg.usage.every else "off"
     lines = []
     for account in names:
-        notes = [note] if (note := accounts.use_note(state, account)) else []
+        notes = [f"priority {accounts.priority(state, account)}"] if any(
+            accounts.priority(state, n) != accounts.DEFAULT_PRIORITY for n in names) else []
+        notes += ["muted"] if accounts.muted(state, account) else []
+        notes += [note] if (note := accounts.use_note(state, account)) else []
         notes += [] if accounts.token(cfg, account) else ["no token"]
         notes += ["rests after a limit"] if accounts.held(state, account, now) else []
         head = f"Claude account {account}" + (f" ({', '.join(notes)})" if notes else "")
@@ -836,6 +849,8 @@ def cmd_uninstall_timer(args) -> int:
 
 
 WORKER_REF = "a worker: <id>, <id>-<key> or <role>/<key>"
+PRIORITY_HELP = ("its priority, 0 to 100 (50 when you give none): among the accounts that can take a session, the "
+                 "highest one gets it")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -964,7 +979,18 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("name", help="a name for the account, such as work")
     a.add_argument("--login", action="store_true", help="log in again, also when its login still works")
     a.add_argument("--token", action="store_true", help="make a new token, also when it has one")
+    a.add_argument("--priority", type=int, help=PRIORITY_HELP)
     a.set_defaults(func=cmd_account_add)
+    a = account_sub.add_parser("set", help="give an account its priority")
+    a.add_argument("name", help="the account")
+    a.add_argument("--priority", type=int, required=True, help=PRIORITY_HELP)
+    a.set_defaults(func=cmd_account_set)
+    a = account_sub.add_parser("mute", help="keep an account added, but start no session on it")
+    a.add_argument("name", help="the account")
+    a.set_defaults(func=cmd_account_mute)
+    a = account_sub.add_parser("unmute", help="use a muted account again")
+    a.add_argument("name", help="the account")
+    a.set_defaults(func=cmd_account_mute)
     a = account_sub.add_parser("list", help="the accounts: who each is, its login, its token and its usage")
     a.set_defaults(func=cmd_account_list)
     a = account_sub.add_parser("remove", help="remove an account: its folder with its login, and its token")

@@ -198,6 +198,20 @@ def test_a_session_that_has_not_taken_its_prompt_yet_is_not_moved(project):
     assert account_moves.move_workers(cfg, state, tmux, claude) == 0 and tmux.window(row["id"])
 
 
+def test_a_worker_on_a_muted_account_finishes_its_turn_there_and_goes_elsewhere_next(project):
+    cfg, state, claude, tmux, row, turn_id = _working(project, turn_answer([work_log()]))
+    accounts.set_muted(state, "main", True)
+    assert account_moves.move_workers(cfg, state, tmux, claude) == 0  # not moved for the muting
+    until(lambda: state.turn(turn_id)["finished_at"] and state.worker(row["id"])["idle"] == 1)
+    assert state.turn(turn_id)["ok"] == 1 and len(project.calls()) == 1
+    watchdog.check(cfg, state, tmux, claude, "run2")  # closes the done window
+    give(project, artifact("a2", "g"))
+    project.queue(turn_answer([work_log("Again.")]))
+    worker_turn.run(cfg, state, claude, tmux, "run2")
+    until(lambda: len(project.calls()) == 2)
+    assert project.calls()[1]["env"]["VAHTOVIK_ACCOUNT"] == "work"
+
+
 def test_a_window_that_a_person_looks_at_is_not_moved(project, monkeypatch):
     cfg, state, claude, tmux, row, _ = _working(project, {"hang": True})
     _checked(project, main=100)

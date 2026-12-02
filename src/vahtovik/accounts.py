@@ -22,6 +22,9 @@ Which account a session gets (pick):
 - vahtovik's own sessions, channel answers and the watchdog, and a session that a person opens, take the same
   account; when none is below the line, they take one below 100 percent: the reserve.
 - An account without usage numbers counts as free, until a session on it hits the limit (hold).
+- The person can rank the accounts (priority, 0 to 100, 50 by default): among the accounts below the line, the
+  highest priority wins, and a session goes back to it as soon as it is free again. A muted account stays added,
+  and gets no new session at all.
 """
 
 from __future__ import annotations
@@ -43,6 +46,9 @@ TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
 CURRENT = "account_current"  # the state key of the one account for all sessions, from before one per model setting
 CURRENTS = "account_currents"  # the state key of the account that new sessions get, per model setting
 WAITING = "accounts_waiting"  # the state key of why new work waits now
+PRIORITY = "account_priority"  # the state key, with the account, of its priority
+MUTED = "account_muted"  # the state key, with the account, that is set while the account is muted
+DEFAULT_PRIORITY = 50
 MODELS = "account_models"  # the state key, with the account, of Claude Code's table: model setting -> real model
 UNLISTED = "models_unlisted"  # the state key of the model settings that the journal has a warning about
 BOTH = {"opusplan": ("opus", "sonnet")}  # a setting that uses two models: Opus in plan mode, Sonnet otherwise
@@ -228,7 +234,9 @@ def use_note(state: State, name: str) -> str | None:
 
 
 def forget(state: State, name: str) -> None:
-    """The account is gone: no session's choice names it any more."""
+    """The account is gone: no session's choice names it any more, and its own settings go too."""
+    for key in (PRIORITY, MUTED, MODELS):
+        state.set_meta(f"{key}:{name}", "")
     state.set_meta(CURRENTS, json.dumps({m: a for m, a in currents(state).items() if a != name}))
     if state.get_meta(CURRENT) == name:
         state.set_meta(CURRENT, "")
@@ -241,31 +249,69 @@ def _set_current(state: State, model: str | None, name: str) -> None:
         state.set_meta(CURRENT, name)
 
 
+def priority(state: State, name: str) -> int:
+    """The account's priority, 0 to 100: among the accounts that can take a session, the highest one gets it."""
+    raw = state.get_meta(f"{PRIORITY}:{name}")
+    return int(raw) if raw else DEFAULT_PRIORITY
+
+
+def check_priority(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+        raise ConfigError("an account's priority is a whole number from 0 to 100; the higher one wins")
+    return value
+
+
+def set_priority(state: State, name: str, value: int) -> None:
+    state.set_meta(f"{PRIORITY}:{name}", str(check_priority(value)))
+
+
+def muted(state: State, name: str) -> bool:
+    """Whether the person muted the account: it stays added, and vahtovik starts no session on it."""
+    return bool(state.get_meta(f"{MUTED}:{name}"))
+
+
+def set_muted(state: State, name: str, value: bool) -> None:
+    state.set_meta(f"{MUTED}:{name}", "1" if value else "")
+
+
+def in_use(cfg: Config, state: State) -> list[str]:
+    """The accounts that vahtovik may start a session on: the ones with a token that are not muted."""
+    return [name for name in usable(cfg) if not muted(state, name)]
+
+
 def pick(cfg: Config, state: State, reserve: bool = False, model: str | None = None,
          now: datetime | None = None) -> str | None:
     """The account for a session with this model setting that starts now, or None when it has to wait. `reserve`:
-    the session is one of vahtovik's own or a person opened it, so it may use the last percents of an account."""
+    the session is one of vahtovik's own or a person opened it, so it may use the last percents of an account.
+    Among the accounts below the line, the highest priority wins; among those, the current one stays; then the one
+    with the most free usage."""
     now = now or datetime.now(timezone.utc)
-    levels = {name: level(cfg, state, name, model, now) for name in usable(cfg) if not held(state, name, now)}
+    levels = {name: level(cfg, state, name, model, now) for name in in_use(cfg, state) if not held(state, name, now)}
     free = [name for name, percent in levels.items() if percent is None or percent < cfg.usage.switch_at]
+    first = [name for name in free if priority(state, name) == max(priority(state, n) for n in free)]
     before = current(state, model)
-    if before in free:
+    if before in first:
         if model and currents(state).get(setting(model)) != before:
             _set_current(state, model, before)  # from now on this setting keeps its own account
         return before
-    if free:
-        best = min(free, key=lambda name: (levels[name] is None, levels[name] or 0, name))
+    if first:
+        best = min(first, key=lambda name: (levels[name] is None, levels[name] or 0, name))
         _set_current(state, model, best)
         if before:
             of, them = (f" on `{setting(model)}`", " for them") if model else ("", "")
+            if before in free:
+                why = "has a lower priority"
+            elif before in levels:
+                why = f"is at {describe(levels[before])}{them}"
+            else:
+                why = "rests after a limit, is muted, or is gone"
             log.warning("Claude accounts: new sessions%s use account %s now (%s); account %s %s", of, best,
-                        describe(levels[best]), before, f"is at {describe(levels[before])}{them}"
-                        if before in levels else "rests after a limit, or is gone")
+                        describe(levels[best]), before, why)
         return best
     if reserve:
         left = [name for name, percent in levels.items() if percent is not None and percent < 100]
         if left:
-            return min(left, key=lambda name: (levels[name], name))
+            return min(left, key=lambda name: (-priority(state, name), levels[name], name))
     return None
 
 
@@ -279,6 +325,8 @@ def waits(cfg: Config, state: State, reserve: bool = False, model: str | None = 
         return None
     if not usable(cfg):
         return f"no Claude account: run `{ADD}`"
+    if not in_use(cfg, state):
+        return "every Claude account is muted: unmute one with `vahtovik account unmute <name>`"
     if pick(cfg, state, reserve, model) is None:
         line = 100 if reserve else cfg.usage.switch_at
         return f"every Claude account is at {line}% or more{' for them' if model else ''}, or rests after a limit"

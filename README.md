@@ -347,6 +347,7 @@ Run again for an account that exists, the command does only what is missing. `--
 ### Which account a session gets
 
 - **New work starts only on an account below `usage.switch_at` (97) percent.** New work is a worker turn or a monitoring session, and the percent is the highest of the limits that count for the session. vahtovik keeps a current account for each model setting and stays on it until it reaches that line, because a change of account loses Claude's prompt cache. Then it takes the account with the most free usage, and the journal says so. So Fable sessions can be on one account while Opus sessions are on another.
+- **Among the accounts below the line, the highest priority wins** (see Priority and muting). The current account stays only among accounts of the same priority.
 - **The last percents are a reserve for vahtovik's own sessions:** channel answers, the watchdog, and a session that you open with `vahtovik open`. They take the same account as new work. When no account is below the line, they take one below 100 percent.
 - **A worker keeps its conversation when its next turn runs on another account.** Its cost goes on in the same total.
 - **A worker that is already working is not moved at the line.** It may use the last percents too. When a limit that counts for it is at 100 percent, or its session stops at a limit, the next run moves it: vahtovik closes its window and opens the same session again on another account, with a fixed message to go on where it stopped. The turn stays the same turn, and nothing counts as failed. A worker whose agent was done only has its window closed. vahtovik never moves a window that you are looking at.
@@ -355,6 +356,13 @@ Run again for an account that exists, the command does only what is missing. `--
 - **An account without usage numbers counts as free.** That is an account whose login has ended: its token still works, so vahtovik still uses it, and leaves it only when a session on it hits the limit. Then the account rests for an hour. vahtovik warns the `notices` channels 5 days and 1 day before a login ends, and when it has ended. Renew it with `vahtovik account add <name> --login`.
 
 How vahtovik knows that an account is full: by its usage numbers. It asks for them at every usage check, and at once when a session on the account fails. Claude Code tells vahtovik when a request of a worker session failed, and of what kind the failure was; the watchdog also names a session that stands at a limit screen. vahtovik reads no error text. It takes Claude Code's word only for an account without usage numbers, and for a token that Claude rejects: such an account rests for an hour, the journal says so, and you make a new token with `vahtovik account add <name> --token` if it goes on.
+
+### Priority and muting
+
+- **Priority:** `vahtovik account set work --priority 80`, or `--priority` of `account add`. It is a number from 0 to 100, and 50 when you give none. Among the accounts that can take a session, the one with the highest priority gets it. So vahtovik uses a lower account only while the higher ones are at the line, and new sessions go back to a higher one as soon as it is free again, for example after its limit reset. A worker in the middle of a turn is not moved for that. The reserve follows priority too.
+- **Muting:** `vahtovik account mute work` keeps the account added, but vahtovik starts no session on it, also not from the reserve. A worker that is working on it finishes its turn there, and its next turn starts on another account. The account's usage is still checked, shown and warned about. `vahtovik account unmute work` takes it back. When every account is muted, new work waits.
+
+`vahtovik status` and `vahtovik account list` show each account's priority, whether it is muted, and which sessions use it.
 
 What changes for a session that runs on an account:
 
@@ -441,13 +449,15 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 | `tell WORKER [WORKER ...] [--message M]` | pass a message (default: stdin) to workers' inboxes: typed into an open idle window, or in their next turn |
 | `memory add [--role R] [--text T]` | add a note (default: stdin) to the role's `MEMORY.md`; inside a worker, the role comes from the environment |
 | `memory remove NUMBER --reason R [--role R]` | remove an entry from the role's `MEMORY.md` |
-| `account add NAME [--login] [--token]` | add a Claude account, or finish or renew one; run it in your own terminal, and sign in in the browser for its login and for its token (see Claude accounts) |
-| `account list` | the accounts: who each is, when its login ends, its token and its usage |
+| `account add NAME [--login] [--token] [--priority N]` | add a Claude account, or finish or renew one; run it in your own terminal, and sign in in the browser for its login and for its token (see Claude accounts) |
+| `account list` | the accounts: who each is, when its login ends, its token, its priority, whether it is muted, and its usage |
+| `account set NAME --priority N` | give an account its priority, 0 to 100 (50 when you give none): among the accounts that can take a session, the highest one gets it |
+| `account mute NAME`, `account unmute NAME` | keep an account added, but start no session on it; use it again |
 | `account remove NAME` | remove an account: its folder with its login, and its token; the conversations stay |
 | `messages [C] [-n N]` | an input channel's last N messages (default 20, 0 for all), with vahtovik's replies, oldest first; inside a channel session, the channel comes from the environment |
 | `acknowledge --text T [--to ID]` | for channel agents: send one short line at once that the person's messages arrived, with the session's context size added, such as "(22k)"; by default in reply to the last waiting message; once per batch, never retried |
 | `log [TEXT] [-n N] [-f]` | the last N journal lines (default 40, 0 for all) that contain TEXT; `-f` keeps showing new lines |
-| `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the Claude accounts, which one new sessions use, and their usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
+| `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the Claude accounts, their priority, which sessions use each, and their usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
 | `install-timer [--every 1m]` | start vahtovik periodically with a systemd user timer |
 | `uninstall-timer` | remove that timer |
 | `check` | validate the config, the knowledge layer, the skills and credentials of roles, sources and channels, `claude`, the Claude accounts (who each is logged in as, its token, its link to the shared conversations, its trust of the project folder), and tmux |

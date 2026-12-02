@@ -232,6 +232,48 @@ def test_a_fable_worker_waits_while_an_opus_worker_starts_in_the_same_run(projec
     assert "Claude accounts: new work on `fable` starts again, on account main" in caplog.text
 
 
+def test_the_highest_priority_among_the_free_accounts_wins(project, caplog):
+    cfg, state = _both(project, _usage(10), _usage(60))
+    accounts.set_priority(state, "work", 80)
+    assert accounts.pick(cfg, state, model="opus") == "work"  # although `main` has more free usage
+    cfg, state = _both(project, _usage(10), _usage(97))
+    assert accounts.pick(cfg, state, model="opus") == "main"
+    assert "new sessions on `opus` use account main now (10%); account work is at 97% for them" in caplog.text
+    cfg, state = _both(project, _usage(10), _usage(3))  # the limit of `work` reset
+    assert accounts.pick(cfg, state, model="opus") == "work"  # sessions go back to it at once
+    assert "new sessions on `opus` use account work now (5%); account main has a lower priority" in caplog.text
+
+
+def test_accounts_of_the_same_priority_keep_the_current_one(project):
+    cfg, state = _both(project, _usage(40), _usage(50))
+    for name in ("main", "work"):
+        accounts.set_priority(state, name, 70)
+    assert accounts.pick(cfg, state, model="opus") == "main"
+    cfg, state = _both(project, _usage(60), _usage(5))
+    assert accounts.pick(cfg, state, model="opus") == "main"  # no change without need
+
+
+def test_the_reserve_follows_priority_too(project):
+    cfg, state = _both(project, _usage(98), _usage(99))
+    assert accounts.pick(cfg, state, reserve=True, model="opus") == "main"  # the lower one
+    accounts.set_priority(state, "work", 60)
+    assert accounts.pick(cfg, state, reserve=True, model="opus") == "work"
+
+
+def test_a_muted_account_gets_no_session(project):
+    cfg, state = _both(project, _usage(10), _usage(98))
+    accounts.set_muted(state, "main", True)
+    assert accounts.in_use(cfg, state) == ["work"] and accounts.usable(cfg) == ["main", "work"]
+    assert accounts.pick(cfg, state, model="opus") is None  # `work` is past the line, and `main` is muted
+    assert accounts.pick(cfg, state, reserve=True, model="opus") == "work"  # the reserve skips it too
+    accounts.set_muted(state, "work", True)
+    assert accounts.pick(cfg, state, reserve=True, model="opus") is None
+    assert accounts.waits(cfg, state, model="opus") == \
+        "every Claude account is muted: unmute one with `vahtovik account unmute <name>`"
+    accounts.set_muted(state, "main", False)
+    assert accounts.pick(cfg, state, model="opus") == "main"
+
+
 def test_the_last_percents_are_a_reserve_for_vahtoviks_own_sessions(project):
     cfg, state, _ = _checked(project, main=98, work=99)
     assert accounts.pick(cfg, state) is None

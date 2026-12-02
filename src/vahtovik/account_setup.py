@@ -44,10 +44,13 @@ TOKEN_PART = re.compile(r"[A-Za-z0-9_\-]+")
 TOKEN_PREFIX = "sk-ant-oat"
 
 
-def add(cfg: Config, state: State, claude: Claude, name: str, login: bool = False, token: bool = False) -> list[str]:
+def add(cfg: Config, state: State, claude: Claude, name: str, login: bool = False, token: bool = False,
+        priority: int | None = None) -> list[str]:
     """Add the account, or finish or renew one. Returns the lines that say what the account is now."""
     if cfg.claude.auth != "subscription":
         raise ConfigError("accounts are for `claude.auth: subscription`; with an API key there is none to add")
+    if priority is not None:
+        accounts.check_priority(priority)  # refuse a bad one before the sign-ins
     if not NAME.fullmatch(name):
         raise ConfigError(f"the account name {name!r} must be lowercase letters and digits, with single hyphens "
                           "between words")
@@ -88,6 +91,8 @@ def add(cfg: Config, state: State, claude: Claude, name: str, login: bool = Fals
         subprocess.run([cfg.claude.binary], env={**env, accounts.TOKEN_VAR: accounts.token(cfg, name) or ""},
                        cwd=cfg.root)
 
+    if priority is not None:
+        accounts.set_priority(state, name, priority)
     usage_limits.check_account(cfg, state, claude, name, now_anyway=True)
     log.info("Claude accounts: account %s added or renewed: logged in as %s, token %s", name, who, how)
     lines = [f"Account {name}: its login and its token are in place (the token was {how})."] + describe(
@@ -129,6 +134,9 @@ def describe(cfg: Config, state: State, claude: Claude, name: str, status: dict 
         lines.append(f"  login: {_who(status)}" + (f", ends {ends}" if ends else ""))
     lines.append("  token: " + ("saved" if accounts.token(cfg, name) else
                                 f"none, so no session runs on it; run `vahtovik account add {name}`"))
+    lines.append(f"  priority: {accounts.priority(state, name)}" + (
+        f"; muted: vahtovik starts no session on it until `vahtovik account unmute {name}`"
+        if accounts.muted(state, name) else ""))
     found = usage_limits.last(state, name)
     if found and found[1] and accounts.level(cfg, state, name, now=now) is not None:
         lines.append("  usage: " + "; ".join(f"{m.name.removeprefix('the ')} {round(m.percent)}%, "
@@ -138,6 +146,24 @@ def describe(cfg: Config, state: State, claude: Claude, name: str, status: dict 
     notes = [note] if (note := accounts.use_note(state, name)) else []
     notes += ["it rests after a limit"] if accounts.held(state, name, now) else []
     return lines + ([f"  now: {', '.join(notes)}"] if notes else [])
+
+
+def set_priority(cfg: Config, state: State, name: str, priority: int) -> list[str]:
+    accounts.check_name(cfg, name)
+    accounts.set_priority(state, name, priority)
+    log.info("Claude accounts: account %s has priority %d now", name, priority)
+    return [f"Account {name} has priority {priority} now. Among the accounts that can take a session, the highest "
+            "priority gets it; new sessions follow at their next start."]
+
+
+def mute(cfg: Config, state: State, name: str, on: bool) -> list[str]:
+    accounts.check_name(cfg, name)
+    accounts.set_muted(state, name, on)
+    log.info("Claude accounts: account %s is %s now", name, "muted" if on else "in use again")
+    if on:
+        return [f"Account {name} is muted: vahtovik starts no session on it. A worker that is working on it finishes "
+                f"its turn there. Its usage is still checked. `vahtovik account unmute {name}` takes it back."]
+    return [f"Account {name} is in use again: new sessions can start on it, by its priority and its usage."]
 
 
 def remove(cfg: Config, state: State, name: str) -> list[str]:

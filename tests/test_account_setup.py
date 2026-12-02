@@ -34,7 +34,8 @@ def test_add_logs_in_makes_the_token_and_opens_claude_code_once(project, termina
     assert [c["token"] for c in setup] == [None, None, TOKEN]  # the first start runs with the token, as sessions do
     assert "== 2 of 3: approve the token in the browser, with the same account: work@example.com (max) ==" in out
     assert "Account work: its login and its token are in place (the token was read from the screen)." in out
-    assert "  login: work@example.com (max), ends 2027-01-20\n  token: saved\n  usage: no numbers\n" in out
+    assert ("  login: work@example.com (max), ends 2027-01-20\n  token: saved\n  priority: 50\n"
+            "  usage: no numbers\n") in out
     assert TOKEN not in out.split("Account work:")[1]  # vahtovik itself never prints it
     assert "vahtovik uses it from the next run on" in out
 
@@ -116,13 +117,50 @@ def test_list_shows_each_account(project, capsys):
         "account main:",
         "  login: person@example.com (max), ends 2027-01-20",
         "  token: saved",
+        "  priority: 50",
         "  usage: no numbers",
         "  now: new sessions use it",
         "account work:",
         "  login: ended, so vahtovik cannot see its usage; renew it with `vahtovik account add work --login`",
         "  token: none, so no session runs on it; run `vahtovik account add work`",
+        "  priority: 50",
         "  usage: no numbers",
     ]
+
+
+def test_priority_and_muting_are_set_with_commands(project, terminal, capsys):
+    project.account("work")
+    assert cli.main(["account", "set", "work", "--priority", "80"]) == 0
+    assert "Account work has priority 80 now." in capsys.readouterr().out
+    assert cli.main(["account", "mute", "main"]) == 0
+    assert "Account main is muted: vahtovik starts no session on it." in capsys.readouterr().out
+    cfg, state, _ = project.load()
+    assert accounts.priority(state, "work") == 80 and accounts.priority(state, "main") == 50
+    assert accounts.muted(state, "main") and accounts.in_use(cfg, state) == ["work"]
+    cli.main(["account", "list"])
+    out = capsys.readouterr().out
+    assert "  priority: 50; muted: vahtovik starts no session on it until `vahtovik account unmute main`\n" in out
+    assert "  priority: 80\n" in out
+    cli.main(["status"])
+    out = capsys.readouterr().out
+    assert "\nClaude account main (priority 50, muted): no usage numbers\n" in out
+    assert "\nClaude account work (priority 80): no usage numbers\n" in out
+    assert cli.main(["account", "unmute", "main"]) == 0
+    assert "Account main is in use again" in capsys.readouterr().out
+    assert not accounts.muted(state, "main")
+
+    for bad in (101, -1):
+        with pytest.raises(ConfigError, match="a whole number from 0 to 100"):
+            account_setup.set_priority(cfg, state, "work", bad)
+    with pytest.raises(ConfigError, match="unknown account 'nobody'"):
+        account_setup.mute(cfg, state, "nobody", True)
+    with pytest.raises(ConfigError, match="a whole number from 0 to 100"):
+        account_setup.add(cfg, state, project.load()[2], "third", priority=500)
+    assert _setup_calls(project) == []  # refused before any sign-in
+    assert cli.main(["account", "add", "third", "--priority", "5"]) == 0
+    assert accounts.priority(state, "third") == 5
+    account_setup.remove(cfg, state, "third")
+    assert accounts.priority(state, "third") == 50  # its settings went with it
 
 
 def test_remove_takes_the_account_out_and_keeps_the_conversations(project, capsys):
