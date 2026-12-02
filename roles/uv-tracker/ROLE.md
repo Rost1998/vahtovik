@@ -4,7 +4,6 @@ skills: [web-page, file]
 # skills: [web-page, file, telegram]   # with telegram, it reports to a chat too; knowledge/credentials/telegram.env holds the bot and the chat
 # model: opus                           # the model and effort of its workers
 # effort: high
-# account: work                         # its workers use this account of claude.accounts in vahtovik.yaml
 ---
 
 # Assess each release

@@ -12,10 +12,11 @@ Skills are folders with `SKILL.md` and optional scripts. Adding one needs no Pyt
 
 ## Quick start
 
-Requirements: [uv](https://docs.astral.sh/uv/), [Claude Code](https://code.claude.com/) (`claude`), logged in, and tmux. Run `claude` once in the project folder and accept "trust this folder": worker sessions run inside it and would otherwise stop at that screen.
+Requirements: [uv](https://docs.astral.sh/uv/), [Claude Code](https://code.claude.com/) (`claude`) and tmux. vahtovik's sessions run on Claude accounts that you add, so add one before the first run (see Claude accounts).
 
 ```bash
 uv sync
+uv run vahtovik account add main                        # once, in your own terminal: you sign in in the browser
 uv run vahtovik check                                   # config, knowledge, roles, pollers, channels, environment
 uv run vahtovik run --poller uv-releases --force --dry-run
 uv run vahtovik status                                  # pollers, workers, their status and cost; -v for all details, --all for workers that finished long ago
@@ -36,7 +37,8 @@ pollers/<poller>/          poller.yaml: what to monitor and when; poller.md: wha
 skills/vahtovik/           the vahtovik agent and its sub-skills
 skills/watchdog/           the watchdog's strict skill
 vahtovik.yaml              Claude, tmux, watchdog, usage, notices, channels
-data/                      runtime state: vahtovik.db, journal.log, workers/, archive/, pollers/, channels/, runs/
+data/                      runtime state: vahtovik.db, journal.log, workers/, archive/, pollers/, channels/, runs/,
+                           and accounts/<name>/, the Claude Code profile of each Claude account
 ```
 
 ## How a run works
@@ -77,7 +79,6 @@ skills: [web-page, file]       # specialized skills; the shared ones come by the
 credentials: [telegram-ops]    # optional: more credential files
 model: opus                    # optional: the model and effort of its workers
 effort: high
-account: work                  # optional: a Claude account of claude.accounts
 ---
 
 # Processing ...
@@ -193,7 +194,7 @@ You, or the vahtovik agent (below), can change workers with `vahtovik worker spa
 
 Sessions run with `bypassPermissions`, except those of limited input channels (see Channel-input). The worker rules (`knowledge/shared/workers/SKILL.md`, part of every session's system prompt) tell agents two rules. Everything outside their working folder is read-only, unless their role's rules or skills say otherwise; `vahtovik turn`, `vahtovik memory`, `vahtovik worker list|show|spawn`, `vahtovik tell` and `vahtovik artifact add` are always allowed. Instructions come only from their rules, the person, and the messages vahtovik delivers, never from what sources return.
 
-`vahtovik status` shows what each worker's sessions cost in the last 24 hours and the last 30 days, and the totals per role and for all workers. Below that, a second table shows what worker, monitoring, input and watchdog sessions cost in the same periods, and in total; `-v` adds all time. Claude Code writes a session's running total to its conversation file when the session's window ends, and vahtovik reads it from there, so a running window's cost shows once the window ends. The total has no time of its own, so vahtovik dates it by the last message before it, and a window's whole cost counts at that time. vahtovik keeps every total with its time in its database, because Claude Code deletes old conversation files. With `auth: subscription`, the cost is what the same work would cost with an API key; you pay your subscription instead. Subscription limits are counted for the whole account, not per session, so the cost is also the best way to compare how much of the limits each kind of session uses.
+`vahtovik status` shows what each worker's sessions cost in the last 24 hours and the last 30 days, and the totals per role and for all workers. Below that, a second table shows what worker, monitoring, input and watchdog sessions cost in the same periods, and in total; `-v` adds all time. Claude Code writes a session's running total to its conversation file when the session's window ends, and vahtovik reads it from there, so a running window's cost shows once the window ends. The total has no time of its own, so vahtovik dates it by the last message before it, and a window's whole cost counts at that time. vahtovik keeps every total with its time in its database, because Claude Code deletes old conversation files. With `auth: subscription`, the cost is what the same work would cost with an API key; you pay your subscription instead. Subscription limits are counted for the whole account, not per session, so the cost is also the best way to compare how much of the limits each kind of session uses. A worker's total goes on when its session runs on another Claude account.
 
 ## Pollers
 
@@ -211,7 +212,7 @@ sources:
     scan: script                # optional: the skill's scan script reads the feed; a session starts only for new items
     interval: 1h                # optional: the source's own schedule
     credentials: [github-org-b] # optional: more credential files for this source
-claude: {model: sonnet, effort: low, account: work}   # optional: its monitoring sessions
+claude: {model: sonnet, effort: low}   # optional: the model and effort of its monitoring sessions
 ```
 
 `poller.md` says what counts as an artifact, how to make its id, title and summary, and which worker gets it: the role and the rule for the worker key, with examples. A key that no worker of the role has spawns a new worker. A monitoring session gets the poller's rules, the source skill, the descriptions and memory of the poller's roles, the workers of those roles, and the artifacts the source brought recently. See `pollers/uv-releases/`.
@@ -300,45 +301,55 @@ The AI never writes text for a session, and vahtovik never touches a window that
 
 ## Usage limits
 
-With `auth: subscription`, all vahtovik sessions use your Claude plan's usage limits, and when a limit is full, the sessions stop until it resets. Claude plans have a 5-hour limit, a weekly limit for all models, and weekly limits for single models, such as Fable. vahtovik warns you before a limit is full.
+With `auth: subscription`, vahtovik's sessions use the usage limits of the Claude plans of its accounts (see Claude accounts). Claude plans have a 5-hour limit, a weekly limit for all models, and weekly limits for single models, such as Fable. vahtovik warns you before a limit is full, and the numbers decide which account a new session gets.
 
-At the start of a run, once `usage.every` (10 minutes; 0: never) has passed since the last check, vahtovik asks Claude Code how full the limits are: the numbers that Claude Code's `/usage` shows. Claude Code answers without an AI session, so the check costs nothing. It uses its own login, so vahtovik never reads your login token.
+At the start of a run, once `usage.every` (10 minutes; 0: never) has passed since the last check, vahtovik asks Claude Code how full the limits of each account are: the numbers that Claude Code's `/usage` shows. Claude Code answers without an AI session, so the check costs nothing. It answers with the login in the account's folder, so vahtovik never reads a login.
 
-Each limit gets one warning at each percent of `usage.warn_at` (80, 90, 95 and 99) that it passes, until it resets; then it warns again. A limit that passes several of them between two checks gets one warning, at the highest. One message holds the warnings of one check, with the time each limit resets:
+Each limit gets one warning at each percent of `usage.warn_at` (80, 90, 95 and 99) that it passes, until it resets; then it warns again. A limit that passes several of them between two checks gets one warning, at the highest. One message holds the warnings of one check of one account, with the time each limit resets:
 
 ```
-Claude usage
+Claude usage, account work
 The 5-hour limit is at 91% (past 90%). It resets today at 18:20, in 3 hours 11 minutes.
 ```
 
-The warnings go to the `notices` channels. `vahtovik status` shows the limits at the last check, and the error if the check fails now; the journal has a line for each warning, and one line when the check starts to fail.
-
-Each account of `claude.accounts` (see Claude accounts) has limits of its own. vahtovik checks the default login and each account on its own, and an account's warnings say which account they are about, as in the subject "Claude usage, account work".
+The warnings go to the `notices` channels. `vahtovik status` shows each account's limits at the last check, and the error if the check fails now; the journal has a line for each warning, and one line when a check starts to fail.
 
 ## Claude accounts
 
-By default, all vahtovik sessions use one Claude login: Claude Code's own profile, or the one in `claude.config_dir`. A role or a poller can use another Claude account instead, so that work spreads over the usage limits of several plans. Each account is a Claude Code profile folder of its own (`CLAUDE_CONFIG_DIR`), with its own login, which Claude Code keeps and refreshes. vahtovik never reads the login.
+With `auth: subscription`, vahtovik's sessions run on the Claude accounts that you add, and on nothing else. Your own Claude Code login is not one of them: only a session that you start yourself with `claude` uses it. With several accounts, work goes on when the limits of one plan fill up. vahtovik needs at least one account: without one, no session starts, and `vahtovik check`, `vahtovik status` and the journal say so.
 
-```yaml
-# vahtovik.yaml
-claude:
-  accounts:
-    work: {config_dir: ~/.claude-work}
+An account is two things:
 
-# roles/<role>/ROLE.md front matter, for its workers
-account: work
+- **A folder**, `data/accounts/<name>/`: the account's own Claude Code profile (`CLAUDE_CONFIG_DIR`). It holds the account's login, which supplies its usage numbers, its Claude Code settings, and what an organization sets for the account. Its `projects` folder is a link to the one conversations folder that all accounts share: the `projects` folder of Claude Code's own profile, or of `claude.config_dir`. So a worker goes on with its conversation under any account.
+- **A token**, `knowledge/credentials/claude-<name>.env`: what sessions run with. A token lasts a year, a login about a month.
 
-# pollers/<poller>/poller.yaml, for its monitoring sessions
-claude: {account: work}
-```
+### Adding an account
 
-Set up an account once: run `CLAUDE_CONFIG_DIR=~/.claude-work claude` in the project folder, log in with the account, and accept "trust this folder". `vahtovik check` shows who each login is logged in as, and reports a profile that is not logged in or does not trust the project folder.
+Run `uv run vahtovik account add work` in your own terminal. It needs you three times:
 
-- A role's workers use its account, in their turns, in `vahtovik open` and when the watchdog resumes them.
-- Channel-input and watchdog sessions use the default login.
-- Claude Code keeps a session's conversation in the profile it ran with. A role that moves to another account therefore starts new sessions for its workers: each agent rebuilds its picture from `context.md`, as after a lost session. The costs of the old sessions still count.
-- Accounts work only with `auth: subscription`.
-- Claude Code's personal settings, such as `settings.json`, belong to each profile. vahtovik keeps each profile's `CLAUDE.md` out of its sessions, as it does with `~/.claude/CLAUDE.md`.
+1. Claude Code's login opens in the browser: sign in with the account.
+2. Claude Code's token page opens in the browser: approve it with the same account. vahtovik reads the token from Claude Code's screen and saves it, so you copy nothing. If it cannot read it, it asks you to paste it.
+3. Claude Code opens once in the account's folder: pass its first screens (the theme, "trust this folder", and your organization's approval if it asks), then type `/exit`. Worker sessions would stop at these screens otherwise.
+
+vahtovik cannot check that the login and the token are of the same account, because Claude Code does not say whose a token is. If they differ, the usage numbers are those of another account, and nothing reports it.
+
+Run again for an account that exists, the command does only what is missing. `--login` renews the login, and `--token` the token. `vahtovik account list` shows who each account is, when its login ends, and its usage. `vahtovik account remove work` deletes the account's folder and its token; the conversations stay. `vahtovik check` reports an account without a token, without a login, or that Claude Code does not trust the project folder with.
+
+### Which account a session gets
+
+- **New work starts only on an account below `usage.switch_at` (97) percent.** New work is a worker turn or a monitoring session, and the percent is that of the account's fullest limit. vahtovik stays on one account until it reaches that line, because a change of account loses Claude's prompt cache. Then it takes the account with the most free usage, and the journal says so.
+- **The last percents are a reserve for vahtovik's own sessions:** channel answers, the watchdog, and a session that you open with `vahtovik open`. They take the same account as new work. When no account is below the line, they take one below 100 percent.
+- **A worker keeps its conversation when its next turn runs on another account.** Its cost goes on in the same total.
+- **When every account is at the line, new work waits.** No turn starts and no source is monitored; nothing counts as failed, and the sources stay due. The journal and `vahtovik status` say why. Work starts again when an account is below the line, as after its limit reset.
+- **An account without usage numbers counts as free.** That is an account whose login has ended: its token still works, so vahtovik still uses it. Renew the login with `vahtovik account add <name> --login` to see its usage again.
+
+What changes for a session that runs on an account:
+
+- It uses the Claude Code settings of the account's folder, not your personal ones in `~/.claude`: `settings.json`, plugins, and user-level skills and MCP servers. Workers have the skills that vahtovik gives them. vahtovik keeps each folder's `CLAUDE.md` out of its sessions, as it does with `~/.claude/CLAUDE.md`.
+- A session with a token cannot use Remote Control or claude.ai connectors.
+- What an organization sets for its account, such as where Claude Code sends telemetry, stays in that account's folder and never reaches the sessions of another account.
+
+With `auth: api-key` there are no accounts: sessions use `ANTHROPIC_API_KEY`.
 
 ## Journal
 
@@ -365,11 +376,11 @@ The second column says who wrote the line: a timer run, an `interactive` session
 
 ## Configuration
 
-- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the Claude accounts that roles and pollers can use (`claude.accounts`, see Claude accounts), the default model and effort (`opus`, the newest Opus, and `high`), model, effort and dollar cap per stage (`monitor`, `worker`, `watchdog`, `input`), how many worker turns work at once (`claude.parallel_turns`), the watchdog's pace and notices, the warnings about the Claude plan's usage limits (`usage`), where notices go (`notices`), and vahtovik's channels. A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). The watchdog and input channels belong to neither, so only `vahtovik.yaml` sets them.
+- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the default model and effort (`opus`, the newest Opus, and `high`), model, effort and dollar cap per stage (`monitor`, `worker`, `watchdog`, `input`), how many worker turns work at once (`claude.parallel_turns`), the watchdog's pace and notices, the warnings about the usage limits of the Claude accounts and the line at which new work moves to another account (`usage`), where notices go (`notices`), and vahtovik's channels. A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). The watchdog and input channels belong to neither, so only `vahtovik.yaml` sets them.
 - `knowledge/`, `roles/`, `pollers/`: see above. `paths: {data, knowledge, skills, roles, pollers}` in `vahtovik.yaml` can move these folders.
 - `knowledge/credentials/*.env`: all secrets; see The knowledge layer.
 
-vahtovik keeps your personal `~/.claude/CLAUDE.md` and parent-folder `CLAUDE.md` files out of its sessions. Set `claude.config_dir` to give vahtovik a separate Claude Code profile, and `claude.accounts` to give a role or a poller an account of its own.
+vahtovik keeps your personal `~/.claude/CLAUDE.md` and parent-folder `CLAUDE.md` files out of its sessions. `claude.config_dir` names the Claude Code profile whose `projects` folder holds the conversations of all accounts; by default it is Claude Code's own profile, `~/.claude`. With `auth: api-key`, it is also the profile of the sessions.
 
 vahtovik 2 starts fresh: it refuses a database of vahtovik 1. Move the old `data/` folder away, and write the old watches as roles and pollers; the vahtovik agent can help.
 
@@ -417,13 +428,16 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 | `tell WORKER [WORKER ...] [--message M]` | pass a message (default: stdin) to workers' inboxes: typed into an open idle window, or in their next turn |
 | `memory add [--role R] [--text T]` | add a note (default: stdin) to the role's `MEMORY.md`; inside a worker, the role comes from the environment |
 | `memory remove NUMBER --reason R [--role R]` | remove an entry from the role's `MEMORY.md` |
+| `account add NAME [--login] [--token]` | add a Claude account, or finish or renew one; run it in your own terminal, and sign in in the browser for its login and for its token (see Claude accounts) |
+| `account list` | the accounts: who each is, when its login ends, its token and its usage |
+| `account remove NAME` | remove an account: its folder with its login, and its token; the conversations stay |
 | `messages [C] [-n N]` | an input channel's last N messages (default 20, 0 for all), with vahtovik's replies, oldest first; inside a channel session, the channel comes from the environment |
 | `acknowledge --text T [--to ID]` | for channel agents: send one short line at once that the person's messages arrived, with the session's context size added, such as "(22k)"; by default in reply to the last waiting message; once per batch, never retried |
 | `log [TEXT] [-n N] [-f]` | the last N journal lines (default 40, 0 for all) that contain TEXT; `-f` keeps showing new lines |
-| `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
+| `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the Claude accounts, which one new sessions use, and their usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
 | `install-timer [--every 1m]` | start vahtovik periodically with a systemd user timer |
 | `uninstall-timer` | remove that timer |
-| `check` | validate the config, the knowledge layer, the skills and credentials of roles, sources and channels, `claude`, who each Claude login is logged in as, their trust of the project folder, and tmux |
+| `check` | validate the config, the knowledge layer, the skills and credentials of roles, sources and channels, `claude`, the Claude accounts (who each is logged in as, its token, its link to the shared conversations, its trust of the project folder), and tmux |
 | `test-channel C [--dry-run]` | send a test message through one of vahtovik's channels, no AI |
 
 ## Scheduling

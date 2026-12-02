@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import channel_guard, delivery, knowledge
+from .. import accounts, channel_guard, delivery, knowledge
 from ..claude_session import Claude, SessionSpec
 from ..config import SCOPE_ENV, Channel, Config, ConfigError
 from ..state import State
@@ -235,6 +235,7 @@ def answer(cfg: Config, state: State, claude: Claude, channel: Channel, run_id: 
                       limits=_limits_text(cfg, channel), history=history, messages=_messages_text(rows)),
         mode=mode, session_id=session_id, name=f"vahtovik channel {channel.name}", env=env, scope=channel.name,
         guard=channel.name if channel.input.limited else None,
+        account=accounts.pick(cfg, state, reserve=True) if cfg.claude.auth == "subscription" else None,
     )
     log.info("%s: Started answering %s, %s session %s%s", channel.name, plural(len(ids), "message"),
              "resumed" if mode == "resume" else "new", session_id[:8], why)

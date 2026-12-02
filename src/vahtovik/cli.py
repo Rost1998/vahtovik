@@ -14,8 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config as config_mod
-from . import (channel_guard, costs, delivery, journal, knowledge, memory, operations, timer, usage_limits,
-               watchdog, windows, worker_status, workers)
+from . import (account_setup, accounts, channel_guard, costs, delivery, journal, knowledge, memory, operations,
+               timer, usage_limits, watchdog, windows, worker_status, workers)
 from .claude_session import Claude
 from .config import EFFORTS, Config, ConfigError
 from .stages import channel_input, monitor, worker_turn
@@ -108,23 +108,26 @@ def _run(cfg: Config, state: State, args, run_id: str) -> int:
     costs.update(state, claude)  # before Claude Code deletes old conversation files
     _watchdog(cfg, state, tmux, claude, run_id)
     usage_limits.check(cfg, state, claude, args.dry_run)  # once usage.every has passed
+    work_waits = accounts.announce(cfg, state)  # no Claude account can take new work now
     now = datetime.now(timezone.utc)
     pollers = [cfg.poller(args.poller)] if args.poller else [p for p in cfg.pollers.values() if p.enabled]
     roles = list(pollers[0].roles) if args.poller else None  # --poller: only the turns of its roles' workers
     sources = {p.name: _due_sources(state, p, now, args.force) for p in pollers} \
-        if args.stage in (None, "monitor") else {}
+        if args.stage in (None, "monitor") and not work_waits else {}
     due = [p for p in pollers if sources.get(p.name)]
     # Reading the channels comes before the run's first line: a read that finds nothing writes no line.
     reading = args.stage in (None, "input") and not args.poller
     for channel in channel_input.due(cfg, state, now, args.force) if reading else []:
         channel_input.receive(cfg, state, channel)
-    inputs = channel_input.waiting(cfg, state) if reading else []
+    # vahtovik's own sessions may use the last percents of an account
+    inputs = channel_input.waiting(cfg, state) if reading and not accounts.waits(cfg, state, reserve=True) else []
     # Turns start at every run, not only when a poller is due: workers left over by an earlier run
     # (claude.parallel_turns, or an open window) start as soon as they can.
     turns_wait = args.stage in (None, "workers") and worker_turn.can_start(cfg, state, tmux, roles)
     retry = args.stage in (None, "deliver") and bool(state.retryable_deliveries(delivery.MAX_ATTEMPTS))
     if not inputs and not due and not turns_wait and not retry:
-        log.info("Nothing due: %s", _nothing_due(cfg, state, pollers, now, args.stage, roles))
+        log.info("Nothing due: %s", f"new work waits: {work_waits}" if work_waits
+                 else _nothing_due(cfg, state, pollers, now, args.stage, roles))
         return 0
     flags = [name for name, on in (("forced", args.force), ("dry run", args.dry_run)) if on]
     flags += [f"stage {args.stage}"] if args.stage else []
@@ -288,6 +291,21 @@ def cmd_memory_remove(args) -> int:
     return _print(memory.remove(cfg, args.role, args.entry, args.reason))
 
 
+def cmd_account_add(args) -> int:
+    cfg, state = _load(who="person")
+    return _print(account_setup.add(cfg, state, Claude(cfg), args.name, args.login, args.token))
+
+
+def cmd_account_list(args) -> int:
+    cfg, state = _load()
+    return _print(account_setup.listing(cfg, state, Claude(cfg)))
+
+
+def cmd_account_remove(args) -> int:
+    cfg, state = _load(who="person")
+    return _print(account_setup.remove(cfg, state, args.name))
+
+
 def cmd_hook(args) -> int:
     """Claude Code runs this for the hooks of worker sessions (worker_status.hooks), and for the guard of limited
     input channels (channel_guard.hooks)."""
@@ -438,19 +456,34 @@ def _inputs(cfg: Config, state: State, verbose: bool = False) -> list[str]:
 
 
 def _usage(cfg: Config, state: State) -> list[str]:
-    """The usage limits of each Claude login at its last check, and the error of a check that fails now."""
-    lines, now = [], datetime.now(timezone.utc)
+    """Each Claude account: whether new sessions use it, its usage limits at its last check, and the error of a
+    check that fails now."""
+    if cfg.claude.auth != "subscription":
+        return []
+    names, now = accounts.names(cfg), datetime.now(timezone.utc)
+    if not names:
+        return [f"Claude accounts: none; run `{accounts.ADD}`", ""]
     warn = ", ".join(map(str, cfg.usage.warn_at)) if cfg.usage.every else "off"
-    for account in usage_limits.logins(cfg):
-        last, of = usage_limits.last(state, account), f" of account {account}" if account else ""
+    lines, current = [], accounts.current(state)
+    for account in names:
+        notes = ["new sessions use it"] if account == current else []
+        notes += [] if accounts.token(cfg, account) else ["no token"]
+        notes += ["rests after a limit"] if accounts.held(state, account, now) else []
+        head = f"Claude account {account}" + (f" ({', '.join(notes)})" if notes else "")
+        last = usage_limits.last(state, account)
         if last and last[1]:
-            lines.append(f"Claude usage{of} at {human(last[0])} (warnings at: {warn}):")
+            old = "" if accounts.level(cfg, state, account, now) is not None else ", too old to count"
+            lines.append(f"{head}: usage at {human(last[0])}{old}:")
             lines += [f"  {m.name.removeprefix('the ')}: {round(m.percent)}%, {usage_limits.resets(m, now)}"
                       for m in last[1]]
+        else:
+            lines.append(f"{head}: no usage numbers")
         error = usage_limits.failure(state, account)
         if error:
-            lines.append(f"Claude usage{of}: the last check failed: {error}")
-    return lines + [""] if lines else []
+            lines.append(f"  the last usage check failed: {error}")
+    lines.append(f"New work starts on an account below {cfg.usage.switch_at}%; usage warnings at: {warn}")
+    waits = accounts.waits(cfg, state)
+    return lines + ([f"New work waits: {waits}"] if waits else []) + [""]
 
 
 def _limits(settings) -> str:
@@ -545,7 +578,6 @@ def _status_details(cfg: Config, state: State, roles: list[str], everything: boo
             continue
         last = state.poller_last_run(poller.name)
         print(f"poller {poller.name}: {'enabled' if poller.enabled else 'disabled'}, roles {', '.join(poller.roles)}, "
-              + (f"account {poller.account}, " if poller.account else "")
               + f"last monitored {human(datetime.fromisoformat(last)) if last else 'never'}")
         for src in poller.sources:
             row = state.source_state(poller.name, src.id)
@@ -558,7 +590,6 @@ def _status_details(cfg: Config, state: State, roles: list[str], everything: boo
     for name in roles:
         role = cfg.roles[name]
         print(f"role {name}: skills {', '.join(role.skills) or 'shared only'}"
-              + (f", account {role.account}" if role.account else "")
               + f", workers {_spent(worker_costs, lambda k, r=name: role_of.get(k) == r)}")
         shown, more = _shown(state, name, everything)
         hidden += more
@@ -676,9 +707,8 @@ def cmd_check(args) -> int:
     if cfg.claude.auth == "api-key" and not os.environ.get("ANTHROPIC_API_KEY"):
         problems.append("claude: auth is api-key but ANTHROPIC_API_KEY is not set; put it in "
                         f"{config_mod.credentials_file(cfg, config_mod.OWN_CREDENTIALS)}")
-    claude = Claude(cfg)
-    for account in [None, *cfg.claude.accounts]:
-        problems += _check_login(cfg, claude, account, logins=bool(binary) and cfg.claude.auth == "subscription")
+    if cfg.claude.auth == "subscription":
+        problems += _check_accounts(cfg, Claude(cfg), logins=bool(binary))
     if not Tmux.installed():
         problems.append("tmux: not found; workers run in tmux windows")
     if not cfg.notice_channels():
@@ -694,26 +724,35 @@ def cmd_check(args) -> int:
     return 1 if problems else 0
 
 
-def _check_login(cfg: Config, claude: Claude, account: str | None, logins: bool) -> list[str]:
-    """Print which Claude account a login of the subscription uses. Returns the problems of its profile: no login,
-    or no trust in the data folder."""
-    name = f"claude account {account}" if account else "claude default login"
-    run = f"run `{claude.start_command(account)}` in {cfg.root}"
-    if logins:
-        status = claude.login(account)
+def _check_accounts(cfg: Config, claude: Claude, logins: bool) -> list[str]:
+    """Print who each Claude account is logged in as. Returns the accounts' problems: none added, no token, no
+    login, no link to the shared conversations, or no trust in the data folder."""
+    if not accounts.names(cfg):
+        return [f"claude: no account, so no session can start; run `{accounts.ADD}`"]
+    problems = []
+    for account in accounts.names(cfg):
+        name, again = f"claude account {account}", f"run `vahtovik account add {account}` again"
+        if not accounts.token(cfg, account):
+            problems.append(f"{name}: no token in {accounts.token_file(cfg, account)}, so no session runs on it; "
+                            f"{again}")
+        if not accounts.linked(cfg, account):
+            problems.append(f"{name}: its `projects` folder is not a link to {accounts.conversations(cfg)}, so its "
+                            f"sessions could not resume a conversation of another account; {again}")
+        if claude.trusts(cfg.data_dir, account) is False:
+            problems.append(f"{name}: Claude Code does not trust {cfg.data_dir} or a folder above it with this "
+                            f"account, so worker sessions would stop at its \"trust this folder\" screen; {again}")
+        status = claude.login(account) if logins else {}
         if status is None:
             print(f"{name}: unknown, `{cfg.claude.binary} auth status` gave no answer")
-        elif not status.get("loggedIn"):
-            return [f"{name}: not logged in, in {claude.profile(account)}; {run}, log in, and accept the trust screen"]
-        else:
+        elif logins and not status.get("loggedIn"):
+            problems.append(f"{name}: the login in {claude.profile(account)} has ended, so vahtovik cannot see its "
+                            f"usage and leaves it only when a session hits the limit; {again}")
+        elif logins:
             plan = status.get("planTier") or status.get("subscriptionType") or status.get("authMethod")
             ends = str(status.get("loginExpiresAt") or "")[:10]
             print(f"{name}: logged in" + (f" as {status['email']}" if status.get("email") else "")
                   + (f" ({plan})" if plan else "") + (f", login ends {ends}" if ends else ""))
-    if claude.trusts(cfg.data_dir, account) is False:
-        return [f"{name}: Claude Code does not trust {cfg.data_dir} or a folder above it, so worker sessions would "
-                f"stop at its \"trust this folder\" screen; {run} and accept"]
-    return []
+    return problems
 
 
 def cmd_test_channel(args) -> int:
@@ -907,6 +946,20 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--reason", required=True, help="why the entry goes")
     m.add_argument("--role", help="default: $VAHTOVIK_ROLE")
     m.set_defaults(func=cmd_memory_remove)
+
+    p = sub.add_parser("account", help="add, see and remove the Claude accounts that the sessions run on")
+    account_sub = p.add_subparsers(dest="account_command", required=True)
+    a = account_sub.add_parser("add", help="add a Claude account, or finish or renew one. Run it in your own "
+                               "terminal: you sign in in the browser, for its login and for its token")
+    a.add_argument("name", help="a name for the account, such as work")
+    a.add_argument("--login", action="store_true", help="log in again, also when its login still works")
+    a.add_argument("--token", action="store_true", help="make a new token, also when it has one")
+    a.set_defaults(func=cmd_account_add)
+    a = account_sub.add_parser("list", help="the accounts: who each is, its login, its token and its usage")
+    a.set_defaults(func=cmd_account_list)
+    a = account_sub.add_parser("remove", help="remove an account: its folder with its login, and its token")
+    a.add_argument("name", help="the account")
+    a.set_defaults(func=cmd_account_remove)
 
     p = sub.add_parser("window", help=argparse.SUPPRESS)
     p.add_argument("spec")

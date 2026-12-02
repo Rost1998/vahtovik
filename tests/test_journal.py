@@ -30,7 +30,8 @@ def test_run_writes_one_line_per_key_event(project):
     assert f'{name}: Created worker "G", spawned by poller p1' in messages
     assert "p1/src-a: Finished monitoring in 0s: 1 found, 1 new, $0.01" in messages
     assert f"{name}: Status finished, importance high: All good." in messages
-    assert any(re.fullmatch(rf"{name}: Started turn: 1 artifact, new session \w{{8}}, tmux window @\d+", m)
+    started = rf"{name}: Started turn: 1 artifact, new session \w{{8}}, Claude account main, tmux window @\d+"
+    assert any(re.fullmatch(started, m)
                for m in messages)
     assert any(re.fullmatch(r"Finished run in \ds: 1 new artifact, 1 worker turn started, \$0.02", m) for m in messages)
 

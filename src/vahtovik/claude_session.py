@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -15,8 +14,8 @@ from pathlib import Path
 
 import jsonschema
 
-from . import channel_guard
-from .config import Config, StageSettings
+from . import accounts, channel_guard
+from .config import Config, ConfigError, StageSettings
 from .util import tail
 
 log = logging.getLogger(__name__)
@@ -47,7 +46,7 @@ class SessionSpec:
     scope: str = "session"  # <role>/<worker> or <poller>/<source>, for the journal
     guard: str | None = None  # a limited input channel: its session runs with the guard (channel_guard.py)
     add_dirs: list[Path] = field(default_factory=list)  # for --add-dir: a folder whose .claude/skills Claude Code loads
-    account: str | None = None  # the account of claude.accounts of the role or poller; None: the default login
+    account: str | None = None  # the Claude account it runs on (accounts.pick); None with auth: api-key
     worker: str | None = None  # the id of the worker whose session this is
 
     @property
@@ -73,17 +72,9 @@ class Claude:
         self.cfg = cfg
 
     def profile(self, account: str | None = None) -> Path:
-        """The Claude Code profile folder (CLAUDE_CONFIG_DIR) of an account of claude.accounts; None: the default
-        login's. It holds the login and the conversation files."""
-        if account:
-            return self.cfg.claude.accounts[account]
-        if self.cfg.claude.config_dir:
-            return self.cfg.claude.config_dir
-        return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-
-    def profiles(self) -> list[Path]:
-        """The profile folders of the default login and of every account."""
-        return list(dict.fromkeys([self.profile(), *self.cfg.claude.accounts.values()]))
+        """The Claude Code profile folder (CLAUDE_CONFIG_DIR) of an account: its login and its settings. None: the
+        profile whose `projects` folder holds the conversations of all accounts."""
+        return accounts.folder(self.cfg, account) if account else accounts.base_profile(self.cfg)
 
     def trusts(self, folder: Path, account: str | None = None) -> bool | None:
         """Whether Claude Code, with the account's profile, trusts the folder or a folder above it, so interactive
@@ -98,16 +89,15 @@ class Claude:
         folder = folder.resolve()
         return any((projects.get(str(p)) or {}).get("hasTrustDialogAccepted") for p in (folder, *folder.parents))
 
-    def session_file(self, session_id: str | None, profiles: list[Path] | None = None) -> Path | None:
-        """The file where Claude Code keeps the session's conversation, in any profile unless profiles are given."""
+    def session_file(self, session_id: str | None) -> Path | None:
+        """The file where Claude Code keeps the session's conversation: in the folder that all accounts share."""
         if not session_id:
             return None
-        return next((path for folder in profiles or self.profiles()
-                     for path in (folder / "projects").glob(f"*/{session_id}.jsonl")), None)
+        return next(iter(accounts.conversations(self.cfg).glob(f"*/{session_id}.jsonl")), None)
 
-    def session_exists(self, session_id: str | None, account: str | None = None) -> bool:
-        """Whether the account's profile has the session, so a session with that account can resume it."""
-        return self.session_file(session_id, [self.profile(account)]) is not None
+    def session_exists(self, session_id: str | None) -> bool:
+        """Whether Claude Code has the session's conversation, so a session can resume it, with any account."""
+        return self.session_file(session_id) is not None
 
     def context_tokens(self, session_id: str | None) -> int | None:
         """How many tokens the session's context held at its last step: the input of the last assistant entry
@@ -198,6 +188,10 @@ class Claude:
 
     def env(self, spec: SessionSpec) -> dict[str, str]:
         env = self._base_env(spec.env, spec.account)
+        if spec.account:  # the session runs with the account's token, in the account's profile
+            accounts.link_conversations(self.cfg, spec.account)  # so it can resume a session of any account
+            env[accounts.TOKEN_VAR] = accounts.token(self.cfg, spec.account) or ""
+            env["VAHTOVIK_ACCOUNT"] = spec.account
         env["VAHTOVIK_HOME"] = str(self.cfg.root)
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"  # context.md and the role's MEMORY.md are the memory
         # A suggestion shows as grey text in the input box, and the watchdog's screen shows it as typed text.
@@ -210,22 +204,27 @@ class Claude:
         return env
 
     def _base_env(self, extra: dict[str, str] | None = None, account: str | None = None) -> dict[str, str]:
-        """The environment of every `claude` that vahtovik runs: its profile and its login."""
+        """The environment of every `claude` that vahtovik runs: its profile, and no login but the profile's own.
+        With it, Claude Code uses the login in the account's folder: for the usage numbers and `vahtovik check`.
+        A session gets the account's token on top (env)."""
         env = {**os.environ, **(extra or {})}
         if account or self.cfg.claude.config_dir:
             env["CLAUDE_CONFIG_DIR"] = str(self.profile(account))
         if self.cfg.claude.auth == "subscription":
-            env.pop("ANTHROPIC_API_KEY", None)  # make sure the subscription login is used
-        if account:  # Claude Code would use these before the login in the account's profile
-            env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-            env.pop("ANTHROPIC_AUTH_TOKEN", None)
+            # Claude Code would use these before the account's own login or token.
+            for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", accounts.TOKEN_VAR):
+                env.pop(name, None)
         return env
 
-    def plan_usage(self, account: str | None = None) -> dict | None:
-        """How full the Claude plan's usage limits are: the `rate_limits` that Claude Code's /usage shows, or None
-        when plan limits do not apply, as with an API key. Claude Code answers this control request without an AI
-        session, with the login of the account's profile, which it refreshes itself. Raises UsageError when it
-        gives no answer."""
+    def login_env(self, account: str) -> dict[str, str]:
+        """The environment in which Claude Code uses the login in the account's folder, and makes it."""
+        return self._base_env(account=account)
+
+    def plan_usage(self, account: str) -> dict | None:
+        """How full the limits of the account's Claude plan are: the `rate_limits` that Claude Code's /usage shows,
+        or None when it has none, as after the login in the account's folder ended. Claude Code answers this
+        control request without an AI session, with that login, which it refreshes itself: a token alone gets no
+        numbers. Raises UsageError when it gives no answer."""
         args = [self.cfg.claude.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                 "--verbose", "--no-session-persistence", "--strict-mcp-config"]
         try:
@@ -253,9 +252,9 @@ class Claude:
             return answer["rate_limits"]
         raise UsageError(tail(proc.stderr or proc.stdout) or f"exit code {proc.returncode}")
 
-    def login(self, account: str | None = None) -> dict | None:
-        """What `claude auth status` says about the login of the account's profile, such as loggedIn and email;
-        None when it gives no answer."""
+    def login(self, account: str) -> dict | None:
+        """What `claude auth status` says about the login in the account's folder, such as loggedIn, email and
+        loginExpiresAt; None when it gives no answer."""
         try:
             proc = subprocess.run([self.cfg.claude.binary, "auth", "status", "--json"], text=True,
                                   capture_output=True, cwd=self.cfg.root, env=self._base_env(account=account),
@@ -264,12 +263,6 @@ class Claude:
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return None
         return answer if isinstance(answer, dict) else None
-
-    def start_command(self, account: str | None = None) -> str:
-        """The command that starts Claude Code with the account's profile, for a person to log in with."""
-        if account or self.cfg.claude.config_dir:
-            return f"CLAUDE_CONFIG_DIR={shlex.quote(str(self.profile(account)))} {self.cfg.claude.binary}"
-        return self.cfg.claude.binary
 
     def run(self, spec: SessionSpec, raw_dir: Path) -> SessionResult:
         """Run a throwaway session in print mode; run it again once if the answer does not match the schema."""
@@ -295,6 +288,8 @@ class Claude:
             )
         except OSError as exc:
             return SessionResult(ok=False, error=f"cannot run {self.cfg.claude.binary}: {exc}")
+        except ConfigError as exc:  # the account's folder
+            return SessionResult(ok=False, error=str(exc))
         duration = time.monotonic() - started
         raw_path.write_text(proc.stdout or proc.stderr)
         base = {"duration_s": duration, "raw_path": raw_path, "session_id": spec.session_id}

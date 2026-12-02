@@ -254,7 +254,9 @@ def show(cfg: Config, state: State, ref: str) -> list[str]:
                  f"{plural(len(json.loads(turn['message_ids'] or '[]')), 'message')}"
                  + (", scheduled" if turn["scheduled_for"] else ""))
         lines.append(f"  latest turn: {turn['id']}, started {_ago(turn['started_at'])}, for {about}, {how}")
-    lines.append(f"  session: {row['session_id'] or 'none yet'}; updated {_ago(row['updated_at'])}")
+    window = state.window_record(row["id"])
+    account = f"; Claude account of its latest window: {window['account']}" if window and window["account"] else ""
+    lines.append(f"  session: {row['session_id'] or 'none yet'}{account}; updated {_ago(row['updated_at'])}")
     if row["merged_into"]:
         target = state.worker(row["merged_into"])
         lines.append(f"  merged into: {workers.name(target) if target else row['merged_into']}")

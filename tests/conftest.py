@@ -29,6 +29,8 @@ effort: xhigh
 Assess each item.
 Report everything with the file skill.
 """
+LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "email": "person@example.com", "planTier": "max",
+         "loginExpiresAt": "2027-01-20T07:13:39.646Z"}  # what `claude auth status` says in a test account's folder
 SESSION_VARS = ("VAHTOVIK_WORKER", "VAHTOVIK_WORKER_NAME", "VAHTOVIK_ROLE", "VAHTOVIK_TURN", "VAHTOVIK_RUN",
                 "VAHTOVIK_DRY_RUN", "VAHTOVIK_ROLES", "VAHTOVIK_CHANNEL", "VAHTOVIK_SOURCE", "VAHTOVIK_POLLER",
                 "ANTHROPIC_API_KEY")
@@ -93,6 +95,28 @@ class Project:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
+    def account(self, name: str = "main", token: str | None = "", usage: dict | None = None,
+                login: dict | None = None, trust: bool = True) -> Path:
+        """Add a Claude account, or change one, as `vahtovik account add` does: its folder, with a link to the
+        conversations that all accounts share, and its token. `usage` is what the fake claude answers to the
+        usage check with the account's login, and `login` what its `auth status` says. Returns the folder."""
+        folder = self.root / "data" / "accounts" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        shared = self.tmp / "claude-home" / "projects"
+        shared.mkdir(parents=True, exist_ok=True)
+        if not (folder / "projects").exists():
+            (folder / "projects").symlink_to(shared, target_is_directory=True)
+        if token is not None:
+            self.credentials(f"claude-{name}", f"CLAUDE_CODE_OAUTH_TOKEN={token or f'sk-ant-oat01-test-{name}'}\n")
+        if usage is not None:
+            (folder / "fake-usage.json").write_text(json.dumps(usage))
+        if login is not None or not (folder / "fake-auth.json").exists():
+            (folder / "fake-auth.json").write_text(json.dumps(login if login is not None else LOGIN))
+        if trust:
+            (folder / ".claude.json").write_text(json.dumps(
+                {"projects": {str(self.root): {"hasTrustDialogAccepted": True}}}))
+        return folder
+
 
 @pytest.fixture(autouse=True)
 def detach_journal():
@@ -118,7 +142,8 @@ def approving_watchdog(monkeypatch):
 
 @pytest.fixture
 def project(tmp_path, monkeypatch) -> Project:
-    """A vahtovik project with one role, one poller, a fake claude, and a tmux server of its own."""
+    """A vahtovik project with one role, one poller, one Claude account (`main`), a fake claude, and a tmux
+    server of its own."""
     socket = f"vahtovik-test-{os.getpid()}-{tmp_path.name}"
     monkeypatch.setattr(Tmux, "use_systemd_run", False)
     monkeypatch.setattr(watchdog, "GRACE", timedelta(0))
@@ -164,6 +189,7 @@ def _project(tmp_path, monkeypatch, socket: str) -> Project:
         },
     }))
     project = Project(root, tmp_path)
+    project.account()  # every session runs on an account
     project.role()
     project.poller(interval="1h", roles=["r1"],
                    sources=[{"id": "src-a", "skill": "rss", "params": {"url": "http://a"}},

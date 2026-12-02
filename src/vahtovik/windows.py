@@ -40,7 +40,7 @@ def launch(cfg: Config, state: State, tmux: Tmux, claude: Claude, spec: SessionS
     # The environment holds the worker's credentials: only this user may read the file, and the window deletes it.
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
         json.dump(data, handle)
-    state.window_started(row["id"], purpose, turn_id)
+    state.window_started(row["id"], purpose, turn_id, spec.account)
     title = f"{row['role']}/{row['key']}"
     return tmux.new_window(row["id"], title, [sys.executable, "-m", "vahtovik", "window", str(path)], spec.workdir)
 

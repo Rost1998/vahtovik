@@ -23,7 +23,9 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what `claude --effort` ta
 AUTH_MODES = ("subscription", "api-key")
 INPUT_COMMANDS = ("status", "log", "tell", "artifact", "worker")  # the vahtovik commands a limited channel may get
 SCOPE_ENV = "VAHTOVIK_ROLES"  # set: vahtovik commands see only workers of these roles (the sessions of limited channels)
-NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # the names of roles and pollers, and worker keys
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # the names of roles, pollers and accounts; worker keys
+ACCOUNT_GONE = ("{where}: `{key}` is gone: every session takes an account from the pool by its usage; remove it, "
+                "and add accounts with `vahtovik account add <name>`")
 
 
 class ConfigError(Exception):
@@ -41,8 +43,9 @@ class StageSettings:
 class ClaudeSettings:
     auth: str = "subscription"
     binary: str = "claude"
-    config_dir: Path | None = None  # the default login's Claude Code profile; None: Claude Code's own default
-    accounts: dict[str, Path] = field(default_factory=dict)  # other logins that roles and pollers can use
+    # the Claude Code profile whose `projects` folder holds the conversations of all accounts, and the profile of
+    # the sessions with auth: api-key; None: Claude Code's own default
+    config_dir: Path | None = None
     model: str = "opus"  # an alias: Claude Code uses the newest Opus
     effort: str = "high"
     stages: dict[str, dict] = field(default_factory=dict)
@@ -69,6 +72,8 @@ class WatchdogSettings:
 class UsageSettings:
     every: timedelta = timedelta(minutes=10)  # how often vahtovik asks Claude Code for the plan's usage; 0: never
     warn_at: list[int] = field(default_factory=lambda: [80, 90, 95, 99])  # one warning at each percent of a limit
+    # new work starts only on an account below this percent; the rest, up to 100, is for vahtovik's own sessions
+    switch_at: int = 97
 
 
 @dataclass
@@ -131,7 +136,6 @@ class Role:
     body: str  # its working rules: how to process, what to report, where and with which skill
     model: str | None = None
     effort: str | None = None
-    account: str | None = None  # set: its workers use this account of claude.accounts
 
     @property
     def role_md(self) -> Path:
@@ -154,7 +158,6 @@ class Poller:
     at: list[time] = field(default_factory=list)  # set: the default times of the day of its sources, over interval
     model: str | None = None  # the model and effort of its monitoring sessions
     effort: str | None = None
-    account: str | None = None  # set: its monitoring sessions use this account of claude.accounts
 
     @property
     def poller_yaml(self) -> Path:
@@ -228,6 +231,17 @@ class Config:
     @property
     def workers_dir(self) -> Path:
         return self.data_dir / "workers"
+
+    @property
+    def accounts_dir(self) -> Path:
+        """One folder per Claude account: its Claude Code profile (accounts.py)."""
+        return self.data_dir / "accounts"
+
+    def account_names(self) -> list[str]:
+        """The Claude accounts: the folders of the accounts folder."""
+        if not self.accounts_dir.is_dir():
+            return []
+        return sorted(p.name for p in self.accounts_dir.iterdir() if p.is_dir() and NAME.fullmatch(p.name))
 
     @property
     def archive_dir(self) -> Path:
@@ -382,9 +396,8 @@ def _load_claude(raw: dict, root: Path) -> ClaudeSettings:
     settings.binary = str(raw.get("binary", settings.binary))
     if raw.get("config_dir"):
         settings.config_dir = _folder(root, raw["config_dir"])
-    settings.accounts = _load_accounts(raw.get("accounts"), root)
-    if settings.accounts and settings.auth != "subscription":
-        raise ConfigError("claude.accounts work only with auth: subscription")
+    if raw.get("accounts"):
+        raise ConfigError(ACCOUNT_GONE.format(where=CONFIG_FILE, key="claude.accounts"))
     settings.model = str(raw.get("model", settings.model))
     settings.effort = check_effort(raw.get("effort", settings.effort), "claude") or settings.effort
     settings.stages = _stage_overrides(raw.get("stages"), "claude.stages")
@@ -397,18 +410,6 @@ def _load_claude(raw: dict, root: Path) -> ClaudeSettings:
 
 def _folder(root: Path, value: object) -> Path:
     return (root / Path(str(value)).expanduser()).resolve()
-
-
-def _load_accounts(raw: object, root: Path) -> dict[str, Path]:
-    """claude.accounts: name -> {config_dir: the account's Claude Code profile}."""
-    if not isinstance(raw or {}, dict):
-        raise ConfigError("claude.accounts must be a mapping of account name to {config_dir: ...}")
-    accounts = {}
-    for name, item in (raw or {}).items():
-        if not isinstance(item, dict) or not item.get("config_dir"):
-            raise ConfigError(f"claude.accounts: account {name!r} needs a config_dir, its Claude Code profile")
-        accounts[str(name)] = _folder(root, item["config_dir"])
-    return accounts
 
 
 def _load_tmux(raw: object) -> TmuxSettings:
@@ -450,6 +451,11 @@ def _load_usage(raw: object) -> UsageSettings:
         if any(isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 100 for v in value):
             raise ConfigError("usage.warn_at must be a list of whole percents from 1 to 100, such as [80, 90]")
         settings.warn_at = sorted(set(value))
+    if "switch_at" in raw:
+        value = raw["switch_at"]
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 100:
+            raise ConfigError("usage.switch_at must be a whole percent from 1 to 100, such as 97")
+        settings.switch_at = value
     return settings
 
 
@@ -515,29 +521,22 @@ def _load_input(raw: dict, where: str) -> InputSettings:
     return settings
 
 
-def _account(value: object, where: str, accounts: dict[str, Path]) -> str | None:
-    if not value:
-        return None
-    if str(value) not in accounts:
-        raise ConfigError(f"{where}: unknown account {value!r}; known: {', '.join(sorted(accounts)) or 'none'}; "
-                          f"define it in {CONFIG_FILE} claude.accounts")
-    return str(value)
-
-
 def _check_name(name: str, what: str, path: Path) -> None:
     if not NAME.fullmatch(name):
         raise ConfigError(f"{path}: the {what} name {name!r} must be lowercase letters and digits, "
                           "with single hyphens between words")
 
 
-def _load_role(path: Path, accounts: dict[str, Path]) -> Role:
+def _load_role(path: Path) -> Role:
     where = str(path / ROLE_FILE)
     _check_name(path.name, "role", path)
     try:
         meta, body = parse_front_matter((path / ROLE_FILE).read_text())
     except yaml.YAMLError as exc:
         raise ConfigError(f"{where}: the front matter is not valid YAML: {exc}") from None
-    unknown = set(meta) - {"name", "description", "skills", "credentials", "model", "effort", "account"}
+    if "account" in meta:
+        raise ConfigError(ACCOUNT_GONE.format(where=where, key="account"))
+    unknown = set(meta) - {"name", "description", "skills", "credentials", "model", "effort"}
     if unknown:
         raise ConfigError(f"{where}: unknown front matter {', '.join(sorted(unknown))}")
     if "name" in meta and str(meta["name"]) != path.name:
@@ -551,11 +550,10 @@ def _load_role(path: Path, accounts: dict[str, Path]) -> Role:
         body=body.strip(),
         model=str(meta["model"]) if meta.get("model") else None,
         effort=check_effort(meta.get("effort"), where),
-        account=_account(meta.get("account"), where, accounts),
     )
 
 
-def _load_poller(path: Path, roles: dict[str, Role], accounts: dict[str, Path]) -> Poller:
+def _load_poller(path: Path, roles: dict[str, Role]) -> Poller:
     raw = _read_yaml(path / POLLER_FILE)
     where = str(path / POLLER_FILE)
     _check_name(path.name, "poller", path)
@@ -587,8 +585,10 @@ def _load_poller(path: Path, roles: dict[str, Role], accounts: dict[str, Path]) 
     if unknown:
         raise ConfigError(f"{where}: unknown role {', '.join(unknown)}; make it in roles/<role>/{ROLE_FILE}")
     claude = raw.get("claude") or {}
-    if not isinstance(claude, dict) or set(claude) - {"model", "effort", "account"}:
-        raise ConfigError(f"{where} claude: give only model, effort and account")
+    if isinstance(claude, dict) and "account" in claude:
+        raise ConfigError(ACCOUNT_GONE.format(where=where, key="claude.account"))
+    if not isinstance(claude, dict) or set(claude) - {"model", "effort"}:
+        raise ConfigError(f"{where} claude: give only model and effort")
     return Poller(
         name=path.name,
         dir=path,
@@ -599,7 +599,6 @@ def _load_poller(path: Path, roles: dict[str, Role], accounts: dict[str, Path]) 
         at=at,
         model=str(claude["model"]) if claude.get("model") else None,
         effort=check_effort(claude.get("effort"), f"{where} claude"),
-        account=_account(claude.get("account"), f"{where} claude", accounts),
     )
 
 
@@ -615,8 +614,8 @@ def load(root: Path | None = None) -> Config:
                                                                          "pollers")}
     channels = _load_channels(raw.get("channels"))
     claude = _load_claude(raw.get("claude") or {}, root)
-    roles = {p.name: _load_role(p, claude.accounts) for p in _folders(folder["roles"], ROLE_FILE)}
-    pollers = {p.name: _load_poller(p, roles, claude.accounts) for p in _folders(folder["pollers"], POLLER_FILE)}
+    roles = {p.name: _load_role(p) for p in _folders(folder["roles"], ROLE_FILE)}
+    pollers = {p.name: _load_poller(p, roles) for p in _folders(folder["pollers"], POLLER_FILE)}
     for channel in channels.values():
         unknown = [r for r in (channel.input.roles or []) if r not in roles] if channel.input else []
         if unknown:

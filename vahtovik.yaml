@@ -1,10 +1,11 @@
 # vahtovik global configuration. Secrets go to knowledge/credentials/, not here.
 
 claude:
-  auth: subscription          # subscription (your Claude login) or api-key (ANTHROPIC_API_KEY, runs with --bare)
-  config_dir: null            # optional separate CLAUDE_CONFIG_DIR for vahtovik sessions
-  # accounts:                 # optional: other Claude logins; a role or a poller picks one with `account: work`
-  #   work: {config_dir: ~/.claude-work}   # log in once: CLAUDE_CONFIG_DIR=~/.claude-work claude (README)
+  auth: subscription          # subscription: sessions run on the Claude accounts that you add with
+                              # `vahtovik account add <name>` (README, Claude accounts);
+                              # or api-key (ANTHROPIC_API_KEY, runs with --bare)
+  config_dir: null            # optional: the Claude Code profile whose `projects` folder holds the conversations of
+                              # all accounts; by default Claude Code's own, ~/.claude
   model: opus                 # an alias: Claude Code uses the newest Opus
   effort: high                # low, medium, high, xhigh or max
   stages:                     # settings per stage; a role sets the model and effort of its workers, a poller those of its monitoring
@@ -26,9 +27,11 @@ watchdog:                     # looks after the worker windows at the start of a
   notify_waiting_every: 24h   # repeat that notice this often; 0: never
   long_turn_after: 3h         # warn once about a worker turn running this long; 0: never
 
-usage:                        # warns you when the Claude plan's usage limits fill up (see README, Usage limits)
-  every: 10m                  # how often vahtovik asks Claude Code for the usage; 0: never
+usage:                        # the usage limits of the Claude accounts (see README, Usage limits)
+  every: 10m                  # how often vahtovik asks Claude Code for the usage of each account; 0: never
   warn_at: [80, 90, 95, 99]   # one warning at each percent of a limit, until the limit resets
+  switch_at: 97               # new work starts only on an account below this percent; the rest, up to 100, is a
+                              # reserve for vahtovik's own sessions: channel answers and the watchdog
 
 notices: [local-log]          # where the watchdog's notices and the usage warnings go;
                               # without this line: every input channel that is not limited

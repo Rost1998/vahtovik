@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import delivery, knowledge, windows, worker_status, workers
+from . import accounts, delivery, knowledge, windows, worker_status, workers
 from .claude_session import Claude, SessionSpec
 from .config import Config
 from .stages import worker_turn
@@ -133,13 +133,18 @@ def check(cfg: Config, state: State, tmux: Tmux, claude: Claude, run_id: str | N
     sessions = sessions_to_check(cfg, state, tmux, claude)
     if not sessions:
         return
+    waits = accounts.waits(cfg, state, reserve=True)
+    if waits:
+        log.warning("Watchdog: Skipped a check of %s: %s", plural(len(sessions), "session"), waits)
+        return
+    account = accounts.pick(cfg, state, reserve=True) if cfg.claude.auth == "subscription" else None
     skill = knowledge.watchdog_skill(cfg)
     screens = {str(s["id"]): s for s in skill.meta.get("screens") or []}
     workdir = cfg.data_dir / "watchdog"
     workdir.mkdir(parents=True, exist_ok=True)
     spec = SessionSpec(
         stage="watchdog", workdir=workdir, settings=cfg.stage("watchdog"), schema=load_schema("watchdog"),
-        system_prompt=skill.body, mode="throwaway", scope="watchdog",
+        system_prompt=skill.body, mode="throwaway", scope="watchdog", account=account,
         prompt=render("watchdog.md", now=human(), example=sessions[0].name,
                       sessions="\n\n".join(_facts(cfg, state, tmux, claude, s) for s in sessions),
                       screens="\n".join(f"- `{i}`: {s['looks_like']}" for i, s in screens.items()) or "- none"),
@@ -289,11 +294,14 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
                     reason)
         return
     if action == "resume":
-        account = workers.role_of(cfg, row).account
-        if not claude.session_exists(row["session_id"], account):
+        if not claude.session_exists(row["session_id"]):
             action, reason = "maintenance", f"the session to resume is gone: {reason}"
         else:
-            spec, _ = workers.spec_for(cfg, claude, state, row)
+            try:
+                spec, _ = workers.spec_for(cfg, claude, state, row)
+            except accounts.Waits as exc:
+                log.warning("%s: Watchdog did not resume the session yet: %s (%s)", label, exc, reason)
+                return
             spec.prompt = " ".join(str(meta["resume"]).split())
             window_id = windows.launch(cfg, state, tmux, claude, spec, "resume")
             log.warning("%s: Watchdog resumed the session in tmux window %s: %s", label, window_id, reason)

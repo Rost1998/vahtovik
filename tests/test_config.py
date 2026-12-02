@@ -78,7 +78,7 @@ def test_an_unknown_effort_is_a_config_error(project, where, change):
     (ROLE.replace("effort: xhigh", "effort: hihg"), "unknown effort 'hihg'"),
     (ROLE.replace("effort: xhigh", "recheck: 1d"), "unknown front matter recheck"),
     (ROLE.replace("description:", "name: other\ndescription:"), "names it 'other'; use the folder name"),
-    (ROLE.replace("effort: xhigh", "account: nobody"), "unknown account 'nobody'"),
+    (ROLE.replace("effort: xhigh", "account: work"), "`account` is gone"),
     (ROLE.replace("skills: [file, rss]", "skills: file"), "skills must be a list of names"),
 ])
 def test_a_bad_role_is_a_config_error(project, text, error):
@@ -97,7 +97,8 @@ def test_names_of_roles_and_pollers_are_lowercase_words(project):
     (lambda d: d.update(roles=["nope"]), "unknown role nope"),
     (lambda d: d.pop("roles"), "give roles"),
     (lambda d: d["sources"][1].update(id="src-a"), "unique"),
-    (lambda d: d.update(claude={"group": {}}), "give only model, effort and account"),
+    (lambda d: d.update(claude={"group": {}}), "give only model and effort"),
+    (lambda d: d.update(claude={"account": "work"}), "`claude.account` is gone"),
 ])
 def test_a_bad_poller_is_a_config_error(project, change, error):
     _edit_yaml(_poller(project), change)

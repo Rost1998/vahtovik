@@ -21,7 +21,14 @@ AI session: from the JSON file fake-usage.json in $CLAUDE_CONFIG_DIR, else from 
 fails), or with "plan limits do not apply" when there is no such file. These starts are logged to
 $FAKE_CLAUDE_LOG.usage, not to $FAKE_CLAUDE_LOG.
 
-`claude auth status` prints fake-auth.json in $CLAUDE_CONFIG_DIR, or a login to a Max plan. It is not logged.
+`claude auth status` prints fake-auth.json in $CLAUDE_CONFIG_DIR, or "not logged in". It is not logged.
+
+What `vahtovik account add` runs is logged to $FAKE_CLAUDE_LOG.setup:
+- `claude auth login` writes a login to fake-auth.json in $CLAUDE_CONFIG_DIR; with $FAKE_CLAUDE_LOGIN=fail it fails.
+- `claude setup-token` draws Claude Code's token screen twice, with $FAKE_CLAUDE_TOKEN wrapped over several lines;
+  with $FAKE_CLAUDE_TOKEN=none it shows no token.
+- `claude` alone is the first start in a profile: it writes the trust of the working folder to .claude.json in
+  $CLAUDE_CONFIG_DIR, unless $FAKE_CLAUDE_FIRST_RUN=no-trust.
 """
 
 import fcntl
@@ -51,6 +58,12 @@ def main() -> int:
         return usage(sys.stdin.read())
     if positional[:2] == ["auth", "status"]:
         return auth_status()
+    if positional[:2] == ["auth", "login"]:
+        return auth_login()
+    if positional[:1] == ["setup-token"]:
+        return setup_token()
+    if not args:
+        return first_run()
     printing = "-p" in args
     prompt = sys.stdin.read() if printing else (positional[-1] if positional else "")
 
@@ -167,12 +180,51 @@ def usage(stdin: str) -> int:
 
 
 def auth_status() -> int:
-    """`claude auth status`: from fake-auth.json in $CLAUDE_CONFIG_DIR, or logged in to a Max plan."""
+    """`claude auth status`: from fake-auth.json in $CLAUDE_CONFIG_DIR, or not logged in."""
     path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or "/nonexistent") / "fake-auth.json"
-    answer = json.loads(path.read_text()) if path.is_file() else {
-        "loggedIn": True, "authMethod": "claude.ai", "email": "person@example.com", "planTier": "max",
-        "loginExpiresAt": "2027-01-20T07:13:39.646Z"}
+    answer = json.loads(path.read_text()) if path.is_file() else {"loggedIn": False, "authMethod": "none"}
     print(json.dumps(answer, indent=2))
+    return 0
+
+
+def _setup(what: str) -> Path:
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    _log(".setup", {"what": what, "config_dir": str(folder), "cwd": os.getcwd(),
+                    "token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")})
+    return folder
+
+
+def auth_login() -> int:
+    folder = _setup("login")
+    if os.environ.get("FAKE_CLAUDE_LOGIN") == "fail":
+        print("Login failed", file=sys.stderr)
+        return 1
+    (folder / "fake-auth.json").write_text(json.dumps({
+        "loggedIn": True, "authMethod": "claude.ai", "email": f"{folder.name}@example.com", "planTier": "max",
+        "loginExpiresAt": "2027-01-20T07:13:39.646Z"}))
+    print("Login successful.")
+    return 0
+
+
+def setup_token() -> int:
+    _setup("setup-token")
+    token = os.environ.get("FAKE_CLAUDE_TOKEN") or "sk-ant-oat01-" + "Ab3_-" * 19
+    for _ in range(2):  # Claude Code draws its screen again and again
+        out = "\x1b[2J\x1b[H\x1b[?25l\x1b[32m✔ Long-lived authentication token created\x1b[39m\r\n\r\n"
+        out += "Your OAuth token (valid for 1 year):\r\n"
+        if token != "none":
+            out += "".join(f"\x1b[33m{token[at:at + 40]}\x1b[39m\r\n" for at in range(0, len(token), 40))
+        out += "\x1b[2mStore this token securely. You won't be able to see it again.\x1b[22m\r\n"
+        out += "\x1b[2mUse this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>\x1b[22m\r\n"
+        sys.stdout.write(out)
+        sys.stdout.flush()
+    return 0
+
+
+def first_run() -> int:
+    folder = _setup("first run")
+    if os.environ.get("FAKE_CLAUDE_FIRST_RUN") != "no-trust":
+        (folder / ".claude.json").write_text(json.dumps({"projects": {os.getcwd(): {"hasTrustDialogAccepted": True}}}))
     return 0
 
 

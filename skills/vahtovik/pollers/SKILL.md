@@ -37,7 +37,6 @@ sources:
 claude:                         # optional: its monitoring sessions
   model: sonnet
   effort: low
-  account: work                 # a Claude account of claude.accounts in vahtovik.yaml
 ```
 
 ## 3. `pollers/<poller>/poller.md`

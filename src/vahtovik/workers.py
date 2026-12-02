@@ -23,7 +23,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from . import context_file, journal, knowledge, memory
+from . import accounts, context_file, journal, knowledge, memory
 from .claude_session import Claude, SessionSpec
 from .config import NAME, Config, ConfigError, Role, StageSettings, check_effort
 from .state import State
@@ -361,10 +361,17 @@ def has_changes(cfg: Config, row) -> bool:
         return False
 
 
-def spec_for(cfg: Config, claude: Claude, state: State, row, force_new: bool = False) -> tuple[SessionSpec, str | None]:
-    """Prepare the worker's folder and build its session spec. Returns (spec, note for the prompt or None)."""
+def spec_for(cfg: Config, claude: Claude, state: State, row, force_new: bool = False,
+             reserve: bool = False) -> tuple[SessionSpec, str | None]:
+    """Prepare the worker's folder and build its session spec. Returns (spec, note for the prompt or None). The
+    session gets the Claude account that accounts.pick gives; `reserve`: a person asked for the session. Raises
+    accounts.Waits when no account can take it now."""
+    account = None
+    if cfg.claude.auth == "subscription":
+        account = accounts.pick(cfg, state, reserve)
+        if account is None:
+            raise accounts.Waits(accounts.waits(cfg, state, reserve) or "no Claude account can take the session")
     found = prepare(cfg, state, row)
-    role = role_of(cfg, row)
     stored = row["session_id"]
     spec = SessionSpec(
         stage="worker",
@@ -373,11 +380,10 @@ def spec_for(cfg: Config, claude: Claude, state: State, row, force_new: bool = F
         settings=settings_of(cfg, row),
         env=env(cfg, row, found),
         scope=label(row),
-        account=role.account,
+        account=account,
         worker=row["id"],
     )
-    # A session in another account's profile, as after the role moved to another account, cannot be resumed.
-    if stored and not force_new and claude.session_exists(stored, role.account):
+    if stored and not force_new and claude.session_exists(stored):
         spec.mode, spec.session_id = "resume", stored
         return spec, None
     spec.mode, spec.session_id = "new", str(uuid.uuid4())
@@ -389,9 +395,10 @@ def spec_for(cfg: Config, claude: Claude, state: State, row, force_new: bool = F
 
 def describe(spec: SessionSpec, note: str | None) -> str:
     """How the session starts, for the journal: "resumed session d097ae50" or "new session ..."."""
+    account = f", Claude account {spec.account}" if spec.account else ""
     if spec.mode == "resume":
-        return f"resumed session {spec.session_id[:8]}"
-    return f"new session {spec.session_id[:8]}" + (" (the earlier one was lost or reset)" if note else "")
+        return f"resumed session {spec.session_id[:8]}{account}"
+    return f"new session {spec.session_id[:8]}" + (" (the earlier one was lost or reset)" if note else "") + account
 
 
 def open_session(cfg: Config, state: State, ref: str, new_session: bool = False) -> int:
@@ -408,7 +415,7 @@ def open_session(cfg: Config, state: State, ref: str, new_session: bool = False)
         if is_busy(cfg, row):
             raise ConfigError(f"{name(row)} is busy; try again in a moment")
         claude = Claude(cfg)
-        spec, note = spec_for(cfg, claude, state, row, force_new=new_session)
+        spec, note = spec_for(cfg, claude, state, row, force_new=new_session, reserve=True)  # a person asked
         if spec.mode == "new":
             spec.prompt = f"{note}\n\n{OPEN_NEW_PROMPT}" if note else OPEN_NEW_PROMPT
         window_id = windows.launch(cfg, state, tmux, claude, spec, "open")

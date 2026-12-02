@@ -1,60 +1,60 @@
 import json
+import shutil
+from datetime import datetime, timedelta, timezone
 
 import pytest
-import yaml
-from conftest import ROLE, artifact, give, monitor_answer, run_turns, turn_answer, work_log
+from conftest import artifact, give, monitor_answer, run_turns, turn_answer, until, work_log
 
-from vahtovik import cli
+from vahtovik import accounts, cli, usage_limits, watchdog
 from vahtovik import config as config_mod
 from vahtovik.config import ConfigError
 from vahtovik.stages import monitor
 from vahtovik.tmux import Tmux
-from vahtovik.workers import NEW_FOR_EXISTING, spec_for
+from vahtovik.util import utc_iso
+from vahtovik.workers import spec_for
 
 
-def _edit_yaml(path, change) -> None:
-    data = yaml.safe_load(path.read_text())
-    change(data)
-    path.write_text(yaml.safe_dump(data))
+def now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def _accounts(project, account: str | None = "work") -> None:
-    """Accounts `work` and `home` in vahtovik.yaml; role r1 and poller p1 use `account`."""
-    _edit_yaml(project.root / "vahtovik.yaml", lambda d: d["claude"].update(accounts={
-        "work": {"config_dir": str(project.tmp / "claude-work")}, "home": {"config_dir": "profiles/home"}}))
-    project.role("r1", ROLE.replace("effort: xhigh", f"effort: xhigh\naccount: {account}") if account else ROLE)
-    _edit_yaml(project.root / "pollers/p1/poller.yaml",
-               lambda d: d.update(claude={"account": account}) if account else d.pop("claude", 0))
+def _usage(percent: float, weekly: float = 5, reset: datetime | None = None) -> dict:
+    """What the usage check of an account answers: its 5-hour limit at `percent`."""
+    return {"rate_limits_available": True, "rate_limits": {"limits": [
+        {"kind": "session", "percent": percent, "resets_at": (reset or now() + timedelta(hours=3)).isoformat(),
+         "scope": None},
+        {"kind": "weekly_all", "percent": weekly, "resets_at": (now() + timedelta(days=6)).isoformat(),
+         "scope": None}]}}
 
 
-def test_a_role_and_a_poller_may_name_an_account(project):
-    _accounts(project)
-    cfg = config_mod.load(project.root)
-    assert cfg.claude.accounts == {"work": project.tmp / "claude-work", "home": project.root / "profiles/home"}
-    assert cfg.role("r1").account == "work" and cfg.poller("p1").account == "work"
+NO_NUMBERS = {"rate_limits_available": False, "rate_limits": None}  # as after the account's login ended
 
 
-@pytest.mark.parametrize("change, error", [
-    (lambda d: d["claude"].update(accounts={"work": {}}), "account 'work' needs a config_dir"),
-    (lambda d: d["claude"].update(accounts=["work"]), "claude.accounts must be a mapping"),
-    (lambda d: d["claude"].update(auth="api-key", accounts={"work": {"config_dir": "/x"}}),
-     "claude.accounts work only with auth: subscription"),
-])
-def test_bad_accounts_are_config_errors(project, change, error):
-    _edit_yaml(project.root / "vahtovik.yaml", change)
-    with pytest.raises(ConfigError, match=error):
+def _checked(project, **percents):
+    """Give each named account its usage, add the ones that are new, and check the usage of all now.
+    Returns (cfg, state, claude)."""
+    for name, percent in percents.items():
+        project.account(name, usage=NO_NUMBERS if percent is None else _usage(percent))
+    cfg, state, claude = project.load()
+    for name in cfg.account_names():
+        state.set_meta(f"usage_checked_at:{name}", "")  # due now
+    usage_limits.check(cfg, state, claude)
+    return cfg, state, claude
+
+
+def _folder(project, name: str):
+    return project.root / "data" / "accounts" / name
+
+
+def test_the_old_account_settings_are_config_errors(project):
+    project.config(lambda d: d["claude"].update(accounts={"work": {"config_dir": "/x"}}))
+    with pytest.raises(ConfigError, match="`claude.accounts` is gone.*vahtovik account add"):
         config_mod.load(project.root)
 
 
-def test_an_unknown_account_is_a_config_error(project):
-    _edit_yaml(project.root / "pollers/p1/poller.yaml", lambda d: d.update(claude={"account": "work"}))
-    with pytest.raises(ConfigError, match="unknown account 'work'; known: none"):
-        config_mod.load(project.root)
-
-
-def test_the_sessions_of_a_role_and_a_poller_use_their_account(project, monkeypatch):
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "a-token")
-    _accounts(project)
+def test_a_session_runs_in_its_accounts_folder_with_its_token(project, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-persons-own-token")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "another")
     cfg, state, claude = project.load()
     project.queue(monitor_answer(), monitor_answer())
     monitor.run(cfg, state, claude, cfg.poller("p1"), "r1", project.tmp / "raw")
@@ -64,69 +64,207 @@ def test_the_sessions_of_a_role_and_a_poller_use_their_account(project, monkeypa
     calls = project.calls()
     assert len(calls) == 3
     for call in calls:
-        assert call["env"]["CLAUDE_CONFIG_DIR"] == str(project.tmp / "claude-work")
-        assert "CLAUDE_CODE_OAUTH_TOKEN" not in call["env"]  # it would win over the account's login
+        assert call["env"]["CLAUDE_CONFIG_DIR"] == str(_folder(project, "main"))
+        assert call["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-test-main"
+        assert call["env"]["VAHTOVIK_ACCOUNT"] == "main" and "ANTHROPIC_AUTH_TOKEN" not in call["env"]
         excludes = json.loads(call["args"][call["args"].index("--settings") + 1])["claudeMdExcludes"]
-        assert str(project.tmp / "claude-work" / "CLAUDE.md") in excludes
+        assert str(_folder(project, "main") / "CLAUDE.md") in excludes
     row = state.active_worker("r1", "g")
-    assert claude.session_file(row["session_id"]).is_relative_to(project.tmp / "claude-work")
-
-    _accounts(project, account=None)
-    cfg, state, claude = project.load()
-    spec, _ = spec_for(cfg, claude, state, state.worker(row["id"]))
-    env = claude.env(spec)
-    assert env["CLAUDE_CONFIG_DIR"] == str(cfg.claude.config_dir) and env["CLAUDE_CODE_OAUTH_TOKEN"] == "a-token"
+    # The conversation is in the folder that all accounts share; the account's folder only links to it.
+    assert claude.session_file(row["session_id"]).is_relative_to(project.tmp / "claude-home" / "projects")
+    assert state.window_record(row["id"])["account"] == "main"
 
 
-def test_a_role_moved_to_another_account_starts_new_worker_sessions(project):
+def test_a_worker_resumes_its_conversation_under_another_account(project):
     give(project, artifact("a1", "g"))
     cfg, state, claude = project.load()
     project.queue(turn_answer([work_log()]))
     run_turns(cfg, state, claude, Tmux(cfg), run_id="r1")
     row = state.active_worker("r1", "g")
-    spec, _ = spec_for(cfg, claude, state, row)
-    assert (spec.mode, spec.session_id) == ("resume", row["session_id"])
 
-    _accounts(project)
+    cfg, state, claude = _checked(project, main=98, work=10)
+    watchdog.check(cfg, state, Tmux(cfg), claude, "r2")  # as at the start of every run: it closes the done window
+    give(project, artifact("a2", "g"))
+    project.queue(turn_answer([work_log("Again.")]))
+    run_turns(cfg, state, claude, Tmux(cfg), run_id="r2")
+    call = project.calls()[-1]
+    assert call["args"][call["args"].index("--resume") + 1] == row["session_id"]
+    assert call["env"]["CLAUDE_CONFIG_DIR"] == str(_folder(project, "work"))
+    assert call["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-test-work"
+    assert state.active_worker("r1", "g")["session_id"] == row["session_id"]
+    assert state.window_record(row["id"])["account"] == "work"
+    assert state.latest_turn(row["id"])["ok"] == 1
+
+
+def test_new_work_stays_on_the_current_account_until_it_reaches_the_line(project, caplog):
+    cfg, state, _ = _checked(project, main=50, work=10)
+    assert accounts.pick(cfg, state) == "work"  # the one with the most free usage
+    cfg, state, _ = _checked(project, main=0, work=96)
+    assert accounts.pick(cfg, state) == "work"  # no change without need: a change loses Claude's prompt cache
+    cfg, state, _ = _checked(project, main=30, work=97)
+    assert accounts.pick(cfg, state) == "main" and accounts.current(state) == "main"
+    assert "new sessions use account main now (30%); account work is at 97%" in caplog.text
+
+
+def test_the_last_percents_are_a_reserve_for_vahtoviks_own_sessions(project):
+    cfg, state, _ = _checked(project, main=98, work=99)
+    assert accounts.pick(cfg, state) is None
+    assert accounts.waits(cfg, state) == "every Claude account is at 97% or more, or rests after a limit"
+    assert accounts.pick(cfg, state, reserve=True) == "main"  # the lower one
+    assert accounts.waits(cfg, state, reserve=True) is None
+    cfg, state, _ = _checked(project, main=100, work=100)
+    assert accounts.pick(cfg, state, reserve=True) is None
+    assert accounts.waits(cfg, state, reserve=True) == "every Claude account is at 100% or more, or rests after a limit"
+
+
+def test_the_line_is_a_setting(project):
+    project.config(lambda d: d.update(usage={"switch_at": 60}))
+    cfg, state, _ = _checked(project, main=70, work=59)
+    assert accounts.pick(cfg, state) == "work"
+    project.config(lambda d: d.update(usage={"switch_at": 101}))
+    with pytest.raises(ConfigError, match="usage.switch_at must be a whole percent"):
+        config_mod.load(project.root)
+
+
+def test_an_account_without_fresh_numbers_counts_as_free_until_a_session_hits_the_limit(project):
+    cfg, state, _ = _checked(project, main=98, work=None)  # the login of `work` has ended: no numbers
+    assert accounts.level(cfg, state, "work") is None and accounts.pick(cfg, state) == "work"
+    accounts.hold(state, "work")  # a session on it hit the limit
+    assert accounts.pick(cfg, state) is None and accounts.pick(cfg, state, reserve=True) == "main"
+    accounts.hold(state, "work", now() - timedelta(minutes=1))  # the rest is over
+    assert accounts.pick(cfg, state) == "work"
+
+    cfg, state, _ = _checked(project, main=98, work=99)
+    old = json.loads(state.get_meta("usage_last:work"))
+    state.set_meta("usage_last:work", json.dumps({**old, "at": utc_iso(now() - timedelta(hours=5))}))
+    assert accounts.level(cfg, state, "work") is None  # too old to count
+
+
+def test_a_limit_that_has_reset_counts_as_empty(project):
+    project.account("main", usage=_usage(100, reset=now() - timedelta(minutes=2)))
+    cfg, state, _ = _checked(project)
+    assert accounts.level(cfg, state, "main") == 5  # its weekly limit
+    assert accounts.pick(cfg, state) == "main"
+
+
+def test_an_account_without_a_token_gets_no_session(project):
+    project.account("work", token=None)
+    cfg, state, _ = _checked(project, main=99)
+    assert accounts.names(cfg) == ["main", "work"] and accounts.usable(cfg) == ["main"]
+    assert accounts.pick(cfg, state) is None
+
+
+def test_work_waits_when_every_account_is_at_the_line_and_is_not_failed(project, caplog):
+    cfg, state, _ = _checked(project, main=98, work=97)
+    give(project, artifact("a1", "g"))
+    assert cli.main(["run", "--force"]) == 0
+    assert project.calls() == []  # no monitoring session and no worker turn
+    cfg, state, _ = project.load()
+    row = state.active_worker("r1", "g")
+    assert state.latest_turn(row["id"]) is None
+    assert [a["attempts"] for a in state.pending_artifacts(row["id"], 3)] == [0]
+    assert state.source_last_run("p1", "src-a") is None  # still due
+    assert caplog.text.count("Claude accounts: new work waits: every Claude account is at 97% or more") == 1
+    assert cli.main(["run", "--force"]) == 0
+    assert caplog.text.count("Claude accounts: new work waits") == 1  # one line, not one per run
+
+    _checked(project, main=10)
+    project.queue(monitor_answer(), monitor_answer(), turn_answer([work_log()]))
+    assert cli.main(["run", "--force"]) == 0
+    assert "Claude accounts: new work starts again, on account main" in caplog.text
+    until(lambda: len(project.calls()) == 3)  # two monitoring sessions, and the turn in its window
+
+
+def test_without_an_account_no_session_starts(project, capsys):
+    shutil.rmtree(_folder(project, "main"))
+    cfg, state, _ = project.load()
+    assert accounts.waits(cfg, state) == "no Claude account: run `vahtovik account add <name>`"
+    give(project, artifact("a1", "g"))
+    assert cli.main(["run", "--force"]) == 0
+    assert project.calls() == []
+    capsys.readouterr()
+    assert cli.main(["status"]) == 0
+    assert "Claude accounts: none; run `vahtovik account add <name>`" in capsys.readouterr().out
+    assert cli.main(["check"]) == 1
+    assert "problem: claude: no account, so no session can start; run `vahtovik account add <name>`" in \
+        capsys.readouterr().out
+    with pytest.raises(accounts.Waits, match="no Claude account"):
+        spec_for(cfg, project.load()[2], state, state.active_worker("r1", "g"))
+
+
+def test_with_an_api_key_sessions_have_no_account(project, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key")
+    project.config(lambda d: d["claude"].update(auth="api-key"))
+    give(project, artifact("a1", "g"))
     cfg, state, claude = project.load()
-    spec, note = spec_for(cfg, claude, state, state.worker(row["id"]))
-    assert spec.mode == "new" and spec.session_id != row["session_id"] and note == NEW_FOR_EXISTING
-    assert claude.session_file(row["session_id"]).is_relative_to(cfg.claude.config_dir)  # its costs still count
+    assert accounts.waits(cfg, state) is None
+    spec, _ = spec_for(cfg, claude, state, state.active_worker("r1", "g"))
+    env = claude.env(spec)
+    assert spec.account is None and "VAHTOVIK_ACCOUNT" not in env and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert env["CLAUDE_CONFIG_DIR"] == str(cfg.claude.config_dir) and env["ANTHROPIC_API_KEY"] == "key"
 
 
-def test_trust_is_read_from_the_accounts_profile(project):
-    _accounts(project)
+def test_an_accounts_folder_links_to_the_shared_conversations(project):
+    cfg, _, _ = project.load()
+    shared = project.tmp / "claude-home" / "projects"
+    folder = _folder(project, "work")
+    (folder / "projects").mkdir(parents=True)  # an empty folder that Claude Code made
+    assert not accounts.linked(cfg, "work")
+    accounts.link_conversations(cfg, "work")
+    assert accounts.linked(cfg, "work") and (folder / "projects").resolve() == shared
+    accounts.link_conversations(cfg, "work")  # again: nothing to do
+
+    shutil.rmtree(shared)  # a lost conversations folder comes back, and the link holds
+    accounts.link_conversations(cfg, "work")
+    assert shared.is_dir() and accounts.linked(cfg, "work")
+
+    other = _folder(project, "other") / "projects" / "some-project"
+    other.mkdir(parents=True)
+    (other / "s1.jsonl").write_text("{}\n")
+    with pytest.raises(ConfigError, match="holds conversations of its own"):
+        accounts.link_conversations(cfg, "other")
+
+
+def test_trust_is_read_from_the_accounts_folder(project):
+    project.account("work", trust=False)
     cfg, _, claude = project.load()
-    config = project.tmp / "claude-work" / ".claude.json"
-    config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"projects": {str(cfg.root): {"hasTrustDialogAccepted": True}}}))
-    assert claude.trusts(cfg.data_dir, "work") is True
-    assert claude.trusts(cfg.data_dir) is None and claude.trusts(cfg.data_dir, "home") is None
+    assert claude.trusts(cfg.data_dir, "main") is True and claude.trusts(cfg.data_dir, "work") is None
+    (_folder(project, "work") / ".claude.json").write_text(json.dumps({"projects": {}}))
+    assert claude.trusts(cfg.data_dir, "work") is False
 
 
-def test_status_shows_the_accounts(project, capsys):
-    _accounts(project)
-    cli.main(["status", "-v"])
-    out = "\n" + capsys.readouterr().out
-    assert "\npoller p1: enabled, roles r1, account work, last monitored never" in out
-    assert "\nrole r1: skills file, rss, account work, workers $0.00 in 24 hours" in out
+def test_status_and_worker_show_show_the_accounts(project, capsys):
+    project.account("work", token=None)
+    cfg, state, claude = _checked(project, main=42)
+    give(project, artifact("a1", "g"))
+    project.queue(turn_answer([work_log()]))
+    run_turns(cfg, state, claude, Tmux(cfg), run_id="r1")
+    accounts.hold(state, "work")
+    capsys.readouterr()
+    cli.main(["status"])
+    out = capsys.readouterr().out
+    assert "\nClaude account main (new sessions use it): usage at " in out and "\n  5-hour limit: 42%, resets " in out
+    assert "\nClaude account work (no token, rests after a limit): no usage numbers\n" in out
+    cli.main(["worker", "show", "r1/g"])
+    assert "; Claude account of its latest window: main; " in capsys.readouterr().out
 
 
-def test_check_shows_each_login_and_the_problems_of_its_profile(project, capsys):
-    _accounts(project)
-    work, home = project.tmp / "claude-work", project.root / "profiles/home"
-    home.mkdir(parents=True)
-    (home / "fake-auth.json").write_text(json.dumps({"loggedIn": False, "authMethod": "none"}))
-    work.mkdir()
-    (work / ".claude.json").write_text(json.dumps({"projects": {str(project.root): {"hasTrustDialogAccepted": False}}}))
+def test_check_shows_each_account_and_its_problems(project, capsys):
+    work = project.account("work", token=None, trust=False, login={"loggedIn": False, "authMethod": "none"})
+    (work / "projects").unlink()
+    (work / ".claude.json").write_text(json.dumps({"projects": {}}))
     assert cli.main(["check"]) == 1
     lines = capsys.readouterr().out.splitlines()
-    assert "claude default login: logged in as person@example.com (max), login ends 2027-01-20" in lines
-    assert "claude account work: logged in as person@example.com (max), login ends 2027-01-20" in lines
-    assert [line for line in lines if line.startswith("problem:")] == [  # safe_dump sorted the accounts
-        f"problem: claude account home: not logged in, in {home}; run `CLAUDE_CONFIG_DIR={home} "
-        f"{project.tmp / 'fake-claude'}` in {project.root}, log in, and accept the trust screen",
-        f"problem: claude account work: Claude Code does not trust {project.root / 'data'} or a folder above it, so "
-        f"worker sessions would stop at its \"trust this folder\" screen; run `CLAUDE_CONFIG_DIR={work} "
-        f"{project.tmp / 'fake-claude'}` in {project.root} and accept",
+    assert "claude account main: logged in as person@example.com (max), login ends 2027-01-20" in lines
+    again = "run `vahtovik account add work` again"
+    assert [line for line in lines if line.startswith("problem:")] == [
+        f"problem: claude account work: no token in {project.root / 'knowledge/credentials/claude-work.env'}, so no "
+        f"session runs on it; {again}",
+        f"problem: claude account work: its `projects` folder is not a link to "
+        f"{project.tmp / 'claude-home' / 'projects'}, so its sessions could not resume a conversation of another "
+        f"account; {again}",
+        f"problem: claude account work: Claude Code does not trust {project.root / 'data'} or a folder above it "
+        f"with this account, so worker sessions would stop at its \"trust this folder\" screen; {again}",
+        f"problem: claude account work: the login in {work} has ended, so vahtovik cannot see its usage and leaves "
+        f"it only when a session hits the limit; {again}",
     ]

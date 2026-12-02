@@ -13,7 +13,7 @@ from pathlib import Path
 
 import yaml
 
-from .. import artifacts, knowledge, memory
+from .. import accounts, artifacts, knowledge, memory
 from ..claude_session import Claude, SessionSpec
 from ..config import Config, Poller, Source
 from ..state import State
@@ -129,7 +129,8 @@ def run(cfg: Config, state: State, claude: Claude, poller: Poller, run_id: str, 
             schema=schema(poller), system_prompt=rules_skill.body, mode="throwaway",
             env={**knowledge.session_env(cfg, found, source.credentials),
                  "VAHTOVIK_POLLER": poller.name, "VAHTOVIK_SOURCE": source.id, "VAHTOVIK_RUN": run_id},
-            scope=scope, add_dirs=[links], account=poller.account,
+            scope=scope, add_dirs=[links],
+            account=accounts.pick(cfg, state) if cfg.claude.auth == "subscription" else None,
         )
         log.info("%s: Started monitoring (%s)%s", scope, skill.name, found_by_script)
         result = claude.run(spec, raw_dir)

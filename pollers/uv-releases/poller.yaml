@@ -10,4 +10,4 @@ sources:
     # interval: 1h                # optional: this source's own interval, or its own `at: "09:30"`
     # scan: script                # optional: rss's scan script reads the feed; a session starts only for new entries
     # credentials: [github-org-b] # optional: more files of knowledge/credentials for this source, over its skill's
-# claude: {model: sonnet, effort: low, account: work}   # optional: the model, effort and Claude account of its monitoring sessions
+# claude: {model: sonnet, effort: low}   # optional: the model and effort of its monitoring sessions

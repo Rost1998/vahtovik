@@ -4,8 +4,8 @@ At the start of a run, once `usage.every` has passed, vahtovik asks Claude Code 
 (Claude.plan_usage): the 5-hour limit, the weekly limit for all models, and the weekly limits of single models.
 Each limit gets one warning at each percent of `usage.warn_at` that it passes, until it resets. A limit that passes
 several percents between two checks gets one warning, at the highest. The warnings go to the `notices` channels, by
-default to every input channel that is not limited. The default login and each account of `claude.accounts` have
-limits of their own, and each is checked on its own.
+default to every input channel that is not limited. Each account (accounts.py) has limits of its own, and each is
+checked on its own, with the login in its folder. The numbers also decide which account a new session gets.
 """
 
 from __future__ import annotations
@@ -70,33 +70,36 @@ def meters(rate_limits: dict) -> list[Meter]:
     return [m for m in found if m]
 
 
-def logins(cfg: Config) -> list[str | None]:
-    """The logins whose limits vahtovik checks: the default login (None), then each account."""
-    return [None, *cfg.claude.accounts] if cfg.claude.auth == "subscription" else []
+def logins(cfg: Config) -> list[str]:
+    """The accounts whose limits vahtovik checks."""
+    return cfg.account_names() if cfg.claude.auth == "subscription" else []
 
 
-def _key(name: str, account: str | None) -> str:
-    """The state key of a login: the default login's keys have no suffix."""
-    return f"{name}:{account}" if account else name
+def _key(name: str, account: str) -> str:
+    """The state key of an account."""
+    return f"{name}:{account}"
 
 
-def _of(account: str | None) -> str:
-    return f" of account {account}" if account else ""
+def _of(account: str) -> str:
+    return f" of account {account}"
 
 
 def check(cfg: Config, state: State, claude: Claude, dry_run: bool = False) -> None:
-    """For each login, ask Claude Code for the usage once `usage.every` has passed, and warn about the limits that
-    passed a level."""
+    """For each account, ask Claude Code for the usage once `usage.every` has passed, and warn about the limits
+    that passed a level."""
     if not cfg.usage.every:
         return
     for account in logins(cfg):
-        _check(cfg, state, claude, account, dry_run)
+        check_account(cfg, state, claude, account, dry_run)
 
 
-def _check(cfg: Config, state: State, claude: Claude, account: str | None, dry_run: bool) -> None:
+def check_account(cfg: Config, state: State, claude: Claude, account: str, dry_run: bool = False,
+                  now_anyway: bool = False) -> None:
+    """Ask for the account's usage. `now_anyway`: also before `usage.every` has passed, as after a session on it
+    failed."""
     now = datetime.now(timezone.utc)
     last = state.get_meta(_key("usage_checked_at", account))
-    if last and datetime.fromisoformat(last) + cfg.usage.every > now:
+    if last and datetime.fromisoformat(last) + cfg.usage.every > now and not now_anyway:
         return
     state.set_meta(_key("usage_checked_at", account), utc_iso(now))
     try:
@@ -119,18 +122,18 @@ def _check(cfg: Config, state: State, claude: Claude, account: str | None, dry_r
     if not targets:
         log.warning("Skipped Claude usage warning%s: no channel to send it to; see notices in vahtovik.yaml",
                     _of(account))
-    subject = f"{SUBJECT}, account {account}" if account else SUBJECT
+    subject = f"{SUBJECT}, account {account}"
     for channel in targets:
         delivery.notice(cfg, state, channel, subject, "\n".join(warnings), dry_run=dry_run)
 
 
-def _warnings(cfg: Config, state: State, account: str | None, found: list[Meter], now: datetime) -> list[str]:
+def _warnings(cfg: Config, state: State, account: str, found: list[Meter], now: datetime) -> list[str]:
     """A line for each limit that passed a level of `usage.warn_at` since its last warning. Keeps the levels."""
     before = json.loads(state.get_meta(_key("usage_warned", account)) or "{}")
     warned, lines = {}, []
     for meter in found:
         level = int((before.get(meter.key) or {}).get("level") or 0)
-        reset = _time((before.get(meter.key) or {}).get("resets_at"))
+        reset = when((before.get(meter.key) or {}).get("resets_at"))
         if level and (meter.percent < level or (reset and reset + RESET_MARGIN < now)):
             level = 0  # the limit has reset since its last warning
         passed = [p for p in cfg.usage.warn_at if level < p <= meter.percent]
@@ -153,7 +156,7 @@ def text(meter: Meter, level: int, now: datetime) -> str:
 
 def resets(meter: Meter, now: datetime) -> str:
     """When the limit resets, in local time: "resets today at 18:20, in 3 hours 11 minutes"."""
-    at = _time(meter.resets_at)
+    at = when(meter.resets_at)
     if at is None:
         return "has no reset time"
     local, today = at.astimezone(), now.astimezone().date()
@@ -176,7 +179,8 @@ def _wait(seconds: float) -> str:
     return "in " + " ".join(f"{n} {word}{'' if n == 1 else 's'}" for n, word in parts if n)
 
 
-def _time(value: object) -> datetime | None:
+def when(value: object) -> datetime | None:
+    """A reset time of Claude Code's answer."""
     try:
         at = datetime.fromisoformat(str(value)) if value else None
     except ValueError:
@@ -184,8 +188,8 @@ def _time(value: object) -> datetime | None:
     return at if at is None or at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
-def last(state: State, account: str | None = None) -> tuple[datetime, list[Meter]] | None:
-    """The login's limits at its last check that worked, for `vahtovik status`."""
+def last(state: State, account: str) -> tuple[datetime, list[Meter]] | None:
+    """The account's limits at its last check that worked."""
     raw = state.get_meta(_key("usage_last", account))
     if not raw:
         return None
@@ -193,6 +197,6 @@ def last(state: State, account: str | None = None) -> tuple[datetime, list[Meter
     return datetime.fromisoformat(data["at"]), [Meter(**m) for m in data["meters"]]
 
 
-def failure(state: State, account: str | None = None) -> str:
-    """The error of the login's last check, when that check failed."""
+def failure(state: State, account: str) -> str:
+    """The error of the account's last check, when that check failed."""
     return state.get_meta(_key("usage_error", account)) or ""

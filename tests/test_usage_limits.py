@@ -39,7 +39,7 @@ def usage(project, monkeypatch):
              "resets_at": (now() + timedelta(days=6, hours=7)).isoformat(),
              "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}},
         ]
-        path = profile / "fake-usage.json" if profile else answer  # an account's profile answers on its own
+        path = profile / "fake-usage.json" if profile else answer  # an account's folder answers on its own
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(raw or {"rate_limits_available": True, "rate_limits": {"limits": rows}}))
     set_usage()
@@ -48,9 +48,8 @@ def usage(project, monkeypatch):
 
 def _check(project):
     cfg, state, claude = project.load()
-    for account in cfg.claude.accounts:
-        state.set_meta(f"usage_checked_at:{account}", "")
-    state.set_meta("usage_checked_at", "")  # due now
+    for account in cfg.account_names():
+        state.set_meta(f"usage_checked_at:{account}", "")  # due now
     usage_limits.check(cfg, state, claude)
     return state
 
@@ -98,7 +97,7 @@ def test_warnings_go_to_the_persons_own_input_channels_or_to_the_notices_channel
     state = _check(project)
     assert [r["channel"] for r in state.rows("SELECT channel FROM deliveries")] == ["chat"]
     out = (project.root / "data/chat-out.md").read_text()
-    assert "· Claude usage\n_vahtovik_\n\nThe 5-hour limit is at 90% (past 90%)." in out
+    assert "· Claude usage, account main\n_vahtovik_\n\nThe 5-hour limit is at 90% (past 90%)." in out
     path = project.root / "vahtovik.yaml"
     data = yaml.safe_load(path.read_text())
     data["notices"] = ["log", "shared"]
@@ -141,13 +140,14 @@ def test_a_failed_check_writes_one_line_until_a_check_works(project, usage, capl
     usage(session=10)
     _check(project)
     lines = [r.getMessage() for r in caplog.records if "Claude usage" in r.getMessage()]
-    assert lines == ["Failed checking Claude usage: not logged in", "Checked Claude usage again after a failure"]
+    assert lines == ["Failed checking Claude usage of account main: not logged in",
+                     "Checked Claude usage of account main again after a failure"]
 
 
 def test_no_plan_limits_no_warnings(project, usage):
     usage(raw={"rate_limits_available": False, "rate_limits": None})
     state = _check(project)
-    assert _warnings(state) == [] and usage_limits.last(state)[1] == []
+    assert _warnings(state) == [] and usage_limits.last(state, "main")[1] == []
 
 
 def test_a_run_checks_the_usage_and_status_shows_it(project, usage, capsys):
@@ -159,43 +159,36 @@ def test_a_run_checks_the_usage_and_status_shows_it(project, usage, capsys):
     capsys.readouterr()
     cli.main(["status"])
     out = capsys.readouterr().out
-    assert re.search(r"\(warnings at: 80, 90, 95, 99\):\n  5-hour limit: 82%, resets (today|tomorrow) at ", out)
+    assert re.search(r"Claude account main \(new sessions use it\): usage at .*:\n"
+                     r"  5-hour limit: 82%, resets (today|tomorrow) at ", out)
     assert "\n  weekly limit for all models: 7%, resets on " in out
-
-
-def _account(project) -> object:
-    """Account `work` in vahtovik.yaml. Returns its profile folder."""
-    profile = project.tmp / "claude-work"
-    path = project.root / "vahtovik.yaml"
-    data = yaml.safe_load(path.read_text())
-    data["claude"]["accounts"] = {"work": {"config_dir": str(profile)}}
-    path.write_text(yaml.safe_dump(data))
-    return profile
+    assert "\nNew work starts on an account below 97%; usage warnings at: 80, 90, 95, 99\n" in out
 
 
 def test_each_account_has_its_own_limits_and_warnings(project, usage, capsys):
     from vahtovik import cli
-    work = _account(project)
+    work = project.account("work")
     usage(session=82)
     usage(session=91, weekly=30, profile=work)
     state = _check(project)
     checks = project._lines(project.log_file.with_name("calls.jsonl.usage"))
-    assert [c["config_dir"] for c in checks] == [str(project.tmp / "claude-home"), str(work)]
+    assert [c["config_dir"] for c in checks] == [str(project.root / "data/accounts/main"), str(work)]
     deliveries = state.rows("SELECT subject, body FROM deliveries WHERE channel = 'chat' ORDER BY id")
-    assert [r["subject"] for r in deliveries] == ["Claude usage", "Claude usage, account work"]
+    assert [r["subject"] for r in deliveries] == ["Claude usage, account main", "Claude usage, account work"]
     assert deliveries[0]["body"].startswith("The 5-hour limit is at 82% (past 80%).")
     assert deliveries[1]["body"].startswith("The 5-hour limit is at 91% (past 90%).")
-    usage(session=85)  # the default login's 80% was warned; the account's levels are its own
+    usage(session=85)  # the 80% of `main` was warned; each account's levels are its own
     usage(session=96, weekly=30, profile=work)
     assert [body[:37] for body in _warnings(_check(project))[2:]] == ["The 5-hour limit is at 96% (past 95%)"]
     cli.main(["status"])
     out = capsys.readouterr().out
-    assert re.search(r"\nClaude usage at .*:\n  5-hour limit: 85%, .*\n  weekly limit for all models: 5%", out)
-    assert re.search(r"\nClaude usage of account work at .*:\n  5-hour limit: 96%, ", out)
+    assert re.search(r"Claude account main: usage at .*:\n  5-hour limit: 85%, .*\n  weekly limit for all models: 5%",
+                     out)
+    assert re.search(r"\nClaude account work: usage at .*:\n  5-hour limit: 96%, ", out)
 
 
 def test_a_failing_account_does_not_stop_the_other_checks(project, usage, caplog):
-    work = _account(project)
+    work = project.account("work")
     usage(raw={"exit": 1, "stderr": "not logged in"}, profile=work)
     usage(session=90)
     caplog.set_level(logging.INFO, logger="vahtovik")
@@ -203,4 +196,4 @@ def test_a_failing_account_does_not_stop_the_other_checks(project, usage, caplog
     assert [r.getMessage() for r in caplog.records if "Claude usage" in r.getMessage()][-1] == \
         "Failed checking Claude usage of account work: not logged in"
     assert _warnings(state)[0].startswith("The 5-hour limit is at 90% (past 90%).")
-    assert usage_limits.failure(state, "work") == "not logged in" and usage_limits.failure(state) == ""
+    assert usage_limits.failure(state, "work") == "not logged in" and usage_limits.failure(state, "main") == ""

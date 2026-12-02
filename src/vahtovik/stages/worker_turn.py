@@ -12,7 +12,7 @@ import json
 import logging
 import uuid
 
-from .. import context_file, inbox, knowledge, windows, worker_status, workers
+from .. import accounts, context_file, inbox, knowledge, windows, worker_status, workers
 from ..claude_session import Claude
 from ..config import Config, ConfigError
 from ..state import State
@@ -40,6 +40,7 @@ def run(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str,
         log.error("Skipped worker turns: tmux is not installed")
         return []
     started, held = [], 0
+    no_account = accounts.waits(cfg, state)  # new work waits; a message still goes into an open window
     for worker_id in state.pending_workers(MAX_ATTEMPTS, roles):
         row = state.worker(worker_id)
         if row["role"] not in cfg.roles:
@@ -49,6 +50,8 @@ def run(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str,
             if not inbox.deliver_typed(cfg, state, tmux, row, window) and _waits(state, row):
                 log.warning("%s: Skipped turn: its session window is open; a later run will start it",
                             workers.label(row))
+            continue
+        if no_account:
             continue
         if state.working_turns() >= cfg.claude.parallel_turns:
             held += 1
@@ -76,6 +79,7 @@ def can_start(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = N
     if not Tmux.installed():
         return False
     open_windows = {w.worker: w for w in tmux.windows()}
+    no_account = accounts.waits(cfg, state)
     for worker_id in state.pending_workers(MAX_ATTEMPTS, roles):
         row = state.worker(worker_id)
         if row["role"] not in cfg.roles:
@@ -84,7 +88,7 @@ def can_start(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = N
         if window:
             if inbox.typed_text(cfg, state, row, window):
                 return True
-        elif state.working_turns() < cfg.claude.parallel_turns and not workers.is_busy(cfg, row):
+        elif not no_account and state.working_turns() < cfg.claude.parallel_turns and not workers.is_busy(cfg, row):
             return True
     return False
 
@@ -96,6 +100,8 @@ def _artifacts_text(rows) -> str:
 
 def turn(cfg: Config, state: State, claude: Claude, tmux: Tmux, row, run_id: str) -> str | None:
     """Start the worker's turn in a session window. Returns the turn's id, or None if the window did not start."""
+    if accounts.waits(cfg, state):
+        return None  # no Claude account can take new work now: the turn waits, and is not a failed one
     pending = state.pending_artifacts(row["id"], MAX_ATTEMPTS)
     messages = state.pending_messages(row["id"], MAX_ATTEMPTS)
     ids, message_ids = [r["id"] for r in pending], [m["id"] for m in messages]
@@ -130,7 +136,7 @@ def turn(cfg: Config, state: State, claude: Claude, tmux: Tmux, row, run_id: str
     state.prompt_submitted(row["id"])  # running until the agent reports its status
     try:
         window_id = windows.launch(cfg, state, tmux, claude, spec, "turn", turn_id)
-    except TmuxError as exc:
+    except (TmuxError, ConfigError) as exc:
         fail(cfg, state, state.turn(turn_id), str(exc), 0)
         return None
     what = [plural(len(ids), "artifact")] + ([plural(len(message_ids), "message")] if message_ids else [])
