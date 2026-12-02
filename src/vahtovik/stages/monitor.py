@@ -13,7 +13,7 @@ from pathlib import Path
 
 import yaml
 
-from .. import accounts, artifacts, knowledge, memory
+from .. import account_moves, accounts, artifacts, knowledge, memory
 from ..claude_session import Claude, SessionSpec
 from ..config import Config, Poller, Source
 from ..state import State
@@ -133,7 +133,7 @@ def run(cfg: Config, state: State, claude: Claude, poller: Poller, run_id: str, 
             account=accounts.pick(cfg, state) if cfg.claude.auth == "subscription" else None,
         )
         log.info("%s: Started monitoring (%s)%s", scope, skill.name, found_by_script)
-        result = claude.run(spec, raw_dir)
+        result = account_moves.run_session(cfg, state, claude, spec, raw_dir)
         state.log_session(run_id, "monitor", poller.name, source.id, result)
         if not result.ok:
             backup.restore()

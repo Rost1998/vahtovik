@@ -14,8 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config as config_mod
-from . import (account_setup, accounts, channel_guard, costs, delivery, journal, knowledge, memory, operations,
-               timer, usage_limits, watchdog, windows, worker_status, workers)
+from . import (account_moves, account_setup, accounts, channel_guard, costs, delivery, journal, knowledge, memory,
+               operations, timer, usage_limits, watchdog, windows, worker_status, workers)
 from .claude_session import Claude
 from .config import EFFORTS, Config, ConfigError
 from .stages import channel_input, monitor, worker_turn
@@ -106,9 +106,11 @@ def _running(lock: Path) -> str:
 def _run(cfg: Config, state: State, args, run_id: str) -> int:
     tmux, claude = Tmux(cfg), Claude(cfg)
     costs.update(state, claude)  # before Claude Code deletes old conversation files
-    _watchdog(cfg, state, tmux, claude, run_id)
     usage_limits.check(cfg, state, claude, args.dry_run)  # once usage.every has passed
-    work_waits = accounts.announce(cfg, state)  # no Claude account can take new work now
+    usage_limits.check_logins(cfg, state, claude, args.dry_run)
+    account_moves.move_workers(cfg, state, tmux, claude)  # off the Claude accounts that are full
+    work_waits = account_moves.announce(cfg, state, args.dry_run)  # no Claude account can take new work now
+    _watchdog(cfg, state, tmux, claude, run_id)
     now = datetime.now(timezone.utc)
     pollers = [cfg.poller(args.poller)] if args.poller else [p for p in cfg.pollers.values() if p.enabled]
     roles = list(pollers[0].roles) if args.poller else None  # --poller: only the turns of its roles' workers
@@ -324,6 +326,8 @@ def cmd_hook(args) -> int:
         print(worker_status.on_compact(cfg, row))
     elif args.event == "prompt":
         worker_status.on_prompt(state, row["id"], data.get("session_id"))
+    elif args.event == "stop-failure":
+        worker_status.on_stop_failure(state, row, data)
     else:
         answer = worker_status.on_stop(state, row["id"], data, os.environ.get("VAHTOVIK_TURN"))
         if answer:
@@ -966,7 +970,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_window)
 
     p = sub.add_parser("hook", help=argparse.SUPPRESS)
-    p.add_argument("event", choices=["prompt", "stop", "compact", "guard"])
+    p.add_argument("event", choices=["prompt", "stop", "stop-failure", "compact", "guard"])
     p.add_argument("channel", nargs="?", help="guard: the limited input channel")
     p.set_defaults(func=cmd_hook)
 

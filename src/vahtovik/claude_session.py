@@ -65,6 +65,7 @@ class SessionResult:
     raw_path: Path | None = None
     session_missing: bool = False
     schema_error: bool = False
+    api_error_status: int | None = None  # the HTTP status of the request that failed the session, if one did
 
 
 class Claude:
@@ -300,6 +301,8 @@ class Claude:
             return SessionResult(ok=False, error=message, session_missing=SESSION_MISSING in message, **base)
         base["session_id"] = data.get("session_id") or spec.session_id
         base["cost_usd"] = float(data.get("total_cost_usd") or 0)
+        status = data.get("api_error_status")
+        base["api_error_status"] = status if isinstance(status, int) and not isinstance(status, bool) else None
         if data.get("is_error"):
             message = tail(str(data.get("result") or data.get("subtype") or "error"))
             return SessionResult(ok=False, error=message, session_missing=SESSION_MISSING in message, **base)

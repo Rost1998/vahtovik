@@ -15,7 +15,7 @@ import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 
-from . import delivery
+from . import accounts, delivery
 from .claude_session import Claude, UsageError
 from .config import Config
 from .state import State
@@ -29,6 +29,9 @@ NAMES = {"session": "the 5-hour limit", "weekly_all": "the weekly limit for all 
 OLD_FIELDS = {"five_hour": ("session", None), "seven_day": ("weekly_all", None),
               "seven_day_opus": ("weekly_scoped", "Opus"), "seven_day_sonnet": ("weekly_scoped", "Sonnet")}
 RESET_MARGIN = timedelta(minutes=1)  # a limit's reset time moves by a second or so from one answer to the next
+LOGIN_EVERY = timedelta(hours=6)  # how often vahtovik looks when the login in an account's folder ends
+# one warning when the login has ended, and one each time it comes this close to its end; the nearest step first
+LOGIN_STEPS = (("ended", timedelta(0)), ("a day", timedelta(days=1)), ("5 days", timedelta(days=5)))
 
 
 @dataclass
@@ -125,6 +128,41 @@ def check_account(cfg: Config, state: State, claude: Claude, account: str, dry_r
     subject = f"{SUBJECT}, account {account}"
     for channel in targets:
         delivery.notice(cfg, state, channel, subject, "\n".join(warnings), dry_run=dry_run)
+
+
+def check_logins(cfg: Config, state: State, claude: Claude, dry_run: bool = False) -> None:
+    """Warn the `notices` channels before the login in an account's folder ends, and when it has ended: once at
+    each step. A login lasts about a month, and without it vahtovik cannot see the account's usage. vahtovik looks
+    every LOGIN_EVERY."""
+    now = datetime.now(timezone.utc)
+    for account in logins(cfg) if cfg.usage.every else []:
+        last = state.get_meta(_key("login_checked_at", account))
+        if last and datetime.fromisoformat(last) + LOGIN_EVERY > now:
+            continue
+        state.set_meta(_key("login_checked_at", account), utc_iso(now))
+        status = claude.login(account)
+        if status is None:
+            continue  # no answer: the next look tells
+        ends = when(status.get("loginExpiresAt"))
+        left = (ends - now) if ends else None
+        step = next((s for s, span in LOGIN_STEPS if not status.get("loggedIn") or (left is not None and left <= span)),
+                    "")
+        before = state.get_meta(_key("login_warned", account)) or ""
+        state.set_meta(_key("login_warned", account), step)
+        order = [s for s, _ in LOGIN_STEPS]
+        if not step or (before in order and order.index(before) <= order.index(step)):
+            continue  # nothing new to say
+        renew = (f"Renew it in your own terminal: `vahtovik account add {account} --login`. Sessions still run on "
+                 "the account with its token, but without the login vahtovik cannot see its usage, and leaves the "
+                 "account only when a session hits the limit.")
+        if step == "ended":
+            text = f"The login of Claude account {account} has ended. {renew}"
+        else:
+            text = (f"The login of Claude account {account} ends {ends.astimezone():%a %d %b at %H:%M}, "
+                    f"{_wait(left.total_seconds())}. {renew}")
+        log.warning("Claude accounts: %s", text.split(". ")[0])
+        for channel in cfg.notice_channels():
+            delivery.notice(cfg, state, channel, f"{accounts.SUBJECT}, account {account}", text, dry_run=dry_run)
 
 
 def _warnings(cfg: Config, state: State, account: str, found: list[Meter], now: datetime) -> list[str]:

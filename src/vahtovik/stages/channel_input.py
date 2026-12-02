@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import accounts, channel_guard, delivery, knowledge
+from .. import account_moves, accounts, channel_guard, delivery, knowledge
 from ..claude_session import Claude, SessionSpec
 from ..config import SCOPE_ENV, Channel, Config, ConfigError
 from ..state import State
@@ -239,7 +239,7 @@ def answer(cfg: Config, state: State, claude: Claude, channel: Channel, run_id: 
     )
     log.info("%s: Started answering %s, %s session %s%s", channel.name, plural(len(ids), "message"),
              "resumed" if mode == "resume" else "new", session_id[:8], why)
-    result = claude.run(spec, raw_dir)
+    result = account_moves.run_session(cfg, state, claude, spec, raw_dir, reserve=True)
     state.log_session(run_id, "input", channel.name, channel.name, result)
     error = (result.error or "unknown error") if not result.ok else _check_replies(result.output["replies"], ids)
     if error:

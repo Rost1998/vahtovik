@@ -11,7 +11,7 @@
         "required": ["worker", "action", "reason"],
         "properties": {
           "worker": {"type": "string", "description": "The worker's name, <id>-<key>"},
-          "action": {"type": "string", "enum": ["none", "press", "nudge", "resume", "retry", "maintenance", "failed"]},
+          "action": {"type": "string", "enum": ["none", "press", "nudge", "resume", "retry", "limit", "maintenance", "failed"]},
           "screen_id": {"type": "string"},
           "reason": {"type": "string"}
         }

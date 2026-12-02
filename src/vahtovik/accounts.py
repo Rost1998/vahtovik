@@ -38,6 +38,7 @@ WAITING = "accounts_waiting"  # the state key of why new work waits now
 STALE = timedelta(hours=1)  # usage numbers older than this, and than three checks, say nothing
 HOLD = timedelta(hours=1)  # how long an account that hit a limit rests when no reset time is known
 ADD = "vahtovik account add <name>"
+SUBJECT = "Claude accounts"  # the subject of vahtovik's notices about the accounts themselves
 
 
 class Waits(ConfigError):
@@ -169,18 +170,6 @@ def pick(cfg: Config, state: State, reserve: bool = False, now: datetime | None 
 
 def describe(percent: float | None) -> str:
     return "usage unknown" if percent is None else f"{round(percent)}%"
-
-
-def announce(cfg: Config, state: State) -> str | None:
-    """Why new work waits now, or None when it can start. The journal gets a line when that changes."""
-    reason = waits(cfg, state)
-    if (reason or "") != (state.get_meta(WAITING) or ""):
-        state.set_meta(WAITING, reason or "")
-        if reason:
-            log.error("Claude accounts: new work waits: %s", reason)
-        else:
-            log.info("Claude accounts: new work starts again, on account %s", current(state))
-    return reason
 
 
 def waits(cfg: Config, state: State, reserve: bool = False) -> str | None:

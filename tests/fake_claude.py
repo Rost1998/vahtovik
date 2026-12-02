@@ -8,7 +8,9 @@ and performs the response's actions in the working folder (their results go to $
 - Without -p (interactive, in a tmux window), the prompt is the last argument. Then each line typed into the
   window is the next prompt (logged to $FAKE_CLAUDE_LOG.typed); end of input exits.
 
-Response keys: "mode" ("print" or "interactive": only a session in that mode takes the response); "actions"
+Response keys: "mode" ("print" or "interactive": only a session in that mode takes the response); "stop_failure"
+(a request failed with this kind of error, such as "rate_limit": the StopFailure hook runs instead of Stop, and an
+interactive session stays open); "api_error_status" (print: the HTTP status of the failed request); "actions"
 (a "bash" action runs the PreToolUse hooks first, like the Bash tool); "on_block" (actions run when a Stop hook blocks the first time); "exit" (exit code,
 right after the actions); "screen" (interactive: show this text and wait for a line of keys, as a startup
 screen does, before the prompt); "hang" (interactive: stop responding after the prompt hook);
@@ -94,6 +96,7 @@ def main() -> int:
             "type": "result", "subtype": "success", "is_error": response.get("is_error", False),
             "session_id": session.id, "total_cost_usd": response.get("cost", 0.01),
             "result": response.get("result", ""), "structured_output": response.get("structured_output"),
+            "api_error_status": response.get("api_error_status"),
         }))
         return 0
 
@@ -130,6 +133,11 @@ class Session:
             while True:
                 time.sleep(1)
         perform(response.get("actions", []), self.hook)
+        if "stop_failure" in response:  # a request failed: Claude Code ends the turn, and stays open
+            self.hook("StopFailure", {"error": response["stop_failure"]})
+            if self.interactive:
+                print(response.get("result", "You've hit your session limit · resets 3:45pm"), flush=True)
+            return None
         if "exit" in response:
             print(response.get("stderr", "fake failure"), file=sys.stderr, flush=True)
             return response["exit"]

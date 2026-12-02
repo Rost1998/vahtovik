@@ -53,7 +53,7 @@ def hooks() -> dict:
         hook = {"type": "command", "command": shlex.join([sys.executable, "-m", "vahtovik", "hook", event])}
         return [{**({"matcher": matcher} if matcher else {}), "hooks": [hook]}]
     return {"UserPromptSubmit": command("prompt"), "Stop": command("stop"),
-            "SessionStart": command("compact", "compact")}
+            "StopFailure": command("stop-failure"), "SessionStart": command("compact", "compact")}
 
 
 def on_compact(cfg: Config, row) -> str:
@@ -187,6 +187,17 @@ def on_prompt(state: State, worker_id: str, session_id: str | None) -> None:
     row = state.worker(worker_id)
     if row and session_id and row["session_id"] != session_id:
         state.set_session(worker_id, session_id)
+
+
+def on_stop_failure(state: State, row, hook_data: dict | None = None) -> None:
+    """Claude Code ended the agent's turn because a request failed: a limit of the account's plan, a rejected
+    login, or another error of the API. It names the kind (`error`). The agent is idle, without a status. vahtovik's
+    next run looks at the session: it moves it to another Claude account if this one cannot go on
+    (account_moves.py); otherwise the watchdog looks after it."""
+    error = str((hook_data or {}).get("error") or "unknown")
+    state.window_failed(row["id"], error)
+    state.agent_stopped(row["id"])
+    log.warning("%s: Claude Code ended the agent's turn: a request failed (%s)", workers.label(row), error)
 
 
 def on_stop(state: State, worker_id: str, hook_data: dict | None = None, turn_id: str | None = None) -> dict | None:

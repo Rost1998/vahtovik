@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import accounts, delivery, knowledge, windows, worker_status, workers
+from . import account_moves, accounts, delivery, knowledge, windows, worker_status, workers
 from .claude_session import Claude, SessionSpec
 from .config import Config
 from .stages import worker_turn
@@ -121,6 +121,8 @@ def sessions_to_check(cfg: Config, state: State, tmux: Tmux, claude: Claude) -> 
             continue
         if status in ("maintenance", "failed") or (window is None and status == "idle"):
             continue
+        if window and (state.window_record(row["id"]) or {"failure": None})["failure"] == account_moves.STOPPED:
+            continue  # it stopped at a usage limit and waits for a Claude account: a run moves it
         # Times are kept to the second: a change in the second of the last check counts as a change.
         changed = _last_activity(state, claude, row, window) >= _time(row["checked_at"])
         if status in WORKING or changed:
@@ -151,7 +153,7 @@ def check(cfg: Config, state: State, tmux: Tmux, claude: Claude, run_id: str | N
     )
     names = ", ".join(s.name for s in sessions)
     log.info("Watchdog: Started a check of %s: %s", plural(len(sessions), "session"), names)
-    result = claude.run(spec, cfg.runs_dir(run_id or "watchdog"))
+    result = account_moves.run_session(cfg, state, claude, spec, cfg.runs_dir(run_id or "watchdog"), reserve=True)
     state.log_session(run_id, "watchdog", "", "watchdog", result)
     if not result.ok:
         log.error("Watchdog: Failed a check after %s: %s", duration(result.duration_s), result.error)
@@ -321,6 +323,14 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
         log.warning("%s: Watchdog asked to repeat the latest turn: %s", label, reason)
         return _debug(cfg, state, row, action, "vahtovik counted the latest turn as failed, so a later run "
                       "repeats it", reason)
+    if action == "limit":
+        if same_window and account_moves.stopped_at_limit(cfg, state, tmux, claude, row, current):
+            return  # it goes on with another Claude account
+        if same_window and (state.window_record(worker_id) or {"account": None})["account"]:
+            log.warning("%s: Stopped at a usage limit, and no Claude account can take it now; a later run moves "
+                        "it: %s", label, reason)
+            return
+        action = "maintenance"  # a session without an account, as with an API key
     if action == "maintenance":
         state.set_status(worker_id, "maintenance", reason)
         log.warning("%s: Needs a person: %s", label, reason)

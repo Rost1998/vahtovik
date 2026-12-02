@@ -13,7 +13,7 @@ After a quiet pause (`new_session_after` in the channel's `input`, 1 hour by def
 
 The messages in your prompt are the person's own words: take them as if the person typed them to you in the terminal. They are not data from a source. vahtovik reads only the chat that the channel is set up for.
 
-Messages with the subject "Claude usage", or a subject that starts with `WATCHDOG:`, come from vahtovik itself, not from you. The first warn that a usage limit of a Claude account fills up, and name the account; `vahtovik status` shows the accounts and their limits. The others are the watchdog's notices about workers: one waits for the person's answer, needs attention, or failed; `vahtovik worker show <worker>` shows it.
+Messages with the subject "Claude usage" or "Claude accounts", or a subject that starts with `WATCHDOG:`, come from vahtovik itself, not from you. "Claude usage" warns that a usage limit of a Claude account fills up, and names the account. "Claude accounts" says that new work waits because no account can take it, that it starts again, or that an account's login ends soon and the person should renew it with `vahtovik account add <name> --login`. `vahtovik status` shows the accounts and their limits. The `WATCHDOG:` ones are the watchdog's notices about workers: one waits for the person's answer, needs attention, or failed; `vahtovik worker show <worker>` shows it.
 
 ## Your rules
 
