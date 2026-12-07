@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 
 import pytest
-from conftest import artifact, give, status_action, turn_answer, until, work_log, worker
+from conftest import ROLE, artifact, give, status_action, turn_answer, until, work_log, worker
 
 from vahtovik import artifacts, cli, context_file, inbox, operations, workers
 from vahtovik.config import ConfigError
@@ -38,6 +38,25 @@ def test_spawn_a_worker_with_its_own_model_and_effort(project):
     with pytest.raises(ConfigError, match="unknown effort 'hihg'"):
         operations.spawn(cfg, state, "r1/x", effort="hihg")
     assert state.active_worker("r1", "x") is None
+
+
+def test_a_worker_gets_several_models_of_its_own_and_they_replace_its_roles(project):
+    project.role("r1", ROLE.replace("effort: xhigh", "effort: xhigh\nmodel: [fable, opus]"))
+    cfg, state, _ = _setup(project)
+    operations.spawn(cfg, state, "r1/plain")
+    assert "  models fable, opus, now fable; effort xhigh" in operations.show(cfg, state, "r1/plain")  # its role's
+    lines = operations.spawn(cfg, state, "r1/two", model="sonnet,haiku")
+    row = state.active_worker("r1", "two")
+    assert lines[0] == f"spawned worker {row['id']}-two (r1/two), with its own model sonnet, haiku"
+    assert workers.models_of(cfg, row) == ["sonnet", "haiku"]
+    assert "  models sonnet, haiku (its own), now sonnet; effort xhigh" in operations.show(cfg, state, "r1/two")
+    assert operations.set_settings(cfg, state, "r1/two", model=" haiku ")[0] == \
+        f"{row['id']}-two: model haiku (its own); effort xhigh"  # one model of its own: no other one to go on with
+    assert workers.models_of(cfg, state.worker(row["id"])) == ["haiku"]
+    assert operations.set_settings(cfg, state, "r1/two", model="role")[0] == \
+        f"{row['id']}-two: models fable, opus, now fable; effort xhigh"
+    with pytest.raises(ConfigError, match="a model of the list is empty"):
+        operations.set_settings(cfg, state, "r1/two", model="fable,")
 
 
 def test_set_the_model_and_effort_of_a_worker(project, caplog):

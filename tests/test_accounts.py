@@ -438,3 +438,86 @@ def test_check_shows_each_account_and_its_problems(project, capsys):
         f"problem: claude account work: the login in {work} has ended, so vahtovik cannot see its usage and leaves "
         f"it only when a session hits the limit; {again}",
     ]
+
+
+def _model(call: dict) -> str:
+    return call["args"][call["args"].index("--model") + 1]
+
+
+SEVERAL = ROLE.replace("effort: xhigh", "effort: xhigh\nmodel: [fable, opus]")  # a role with two models
+
+
+def test_a_worker_with_several_models_starts_on_the_first_one_that_an_account_can_take(project, caplog):
+    caplog.set_level("INFO", logger="vahtovik")
+    project.role("r1", SEVERAL)
+    project.account("main", usage=_usage(10, Fable=98))
+    project.account("work", usage=_usage(30, Fable=100))
+    cfg, state, claude = _checked(project)
+    tmux = Tmux(cfg)
+    give(project, artifact("a1", "g"))
+    project.queue(turn_answer([work_log()]))
+    run_turns(cfg, state, claude, tmux)
+    row = state.active_worker("r1", "g")
+    first = project.calls()[-1]
+    assert _model(first) == "opus" and first["env"]["VAHTOVIK_ACCOUNT"] == "main"  # Fable is full, Opus is not
+    assert state.window_record(row["id"])["model"] == "opus"
+    assert ("Works on `opus` now, the next of its models (fable, opus): sessions on `fable`: every Claude account "
+            "is at 97% or more for them, or rests after a limit") in caplog.text
+    assert state.rows("SELECT 1 FROM deliveries WHERE subject = 'Claude accounts'") == []  # nothing waits
+
+    tmux.close(tmux.window(row["id"]).id)  # as the watchdog does after its check
+    give(project, artifact("a2", "g"))
+    project.queue(turn_answer([work_log("Second.")]))
+    run_turns(cfg, state, claude, tmux, run_id="run2")
+    second = project.calls()[-1]
+    assert _model(second) == "opus" and "You work with" not in second["prompt"]  # the same model: nothing to tell
+
+    project.account("main", usage=_usage(10, Fable=40))  # the Fable limit reset
+    cfg, state, claude = _checked(project)
+    tmux.close(tmux.window(row["id"]).id)
+    give(project, artifact("a3", "g"))
+    project.queue(turn_answer([work_log("Third.")]))
+    run_turns(cfg, state, claude, tmux, run_id="run3")
+    third = project.calls()[-1]
+    assert _model(third) == "fable" and "--resume" in third["args"]  # the same session, on its first model again
+    assert "- You work with the model `fable` and the effort `xhigh` now." in third["prompt"]
+    assert "Works on `fable` again, the first of its models" in caplog.text
+
+
+def test_a_worker_waits_when_no_account_can_take_any_of_its_models(project):
+    project.role("r1", SEVERAL)
+    project.account("main", usage=_usage(98, Fable=20))  # the 5-hour limit counts for every model
+    cfg, state, claude = _checked(project)
+    give(project, artifact("a1", "g"))
+    row = state.active_worker("r1", "g")
+    assert workers.settings_of(cfg, state, row).model == "fable"  # the first one, and it waits
+    assert workers.waits(cfg, state, row) == "every Claude account is at 97% or more for them, or rests after a limit"
+    assert run_turns(cfg, state, claude, Tmux(cfg)) == [] and project.calls() == []
+    with pytest.raises(accounts.Waits, match="sessions on `fable`, `opus` wait: every Claude account is at 97%"):
+        spec_for(cfg, claude, state, row)
+    assert workers.settings_of(cfg, state, row, reserve=True).model == "fable"  # a person may use the reserve
+
+
+def test_a_worker_with_one_model_of_its_own_waits_though_its_role_has_more(project):
+    project.role("r1", SEVERAL)
+    project.account("main", usage=_usage(10, Fable=98))
+    cfg, state, claude = _checked(project)
+    row = workers.create(cfg, state, "r1", "own", "Own", "person", model="fable")
+    assert cli.main(["tell", "r1/own", "--message", "Do it."]) == 0
+    assert workers.waits(cfg, state, row) and run_turns(cfg, state, claude, Tmux(cfg)) == []
+    assert state.latest_turn(row["id"]) is None and project.calls() == []
+
+
+def test_nothing_is_typed_into_a_window_while_the_next_start_would_use_another_model(project):
+    project.role("r1", SEVERAL)
+    project.account("main", usage=_usage(10, Fable=20))
+    cfg, state, claude = _checked(project)
+    tmux = Tmux(cfg)
+    give(project, artifact("a1", "g"))
+    project.queue(turn_answer([work_log()]))
+    run_turns(cfg, state, claude, tmux)  # on Fable; its window stays open
+    row = state.active_worker("r1", "g")
+    assert _model(project.calls()[-1]) == "fable" and not workers.has_changes(cfg, state, row)
+    project.account("main", usage=_usage(10, Fable=99))
+    cfg, state, claude = _checked(project)
+    assert workers.has_changes(cfg, state, state.worker(row["id"]))  # the next start is on Opus

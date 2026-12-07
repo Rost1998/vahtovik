@@ -36,8 +36,9 @@ def spawn(cfg: Config, state: State, ref: str, skills: list[str] = (), title: st
           message: str | None = None, watch: bool = False, env: Mapping[str, str] = os.environ,
           model: str | None = None, effort: str | None = None) -> list[str]:
     """Spawn a worker, <role>/<key>. Inside a worker, that worker is its parent, and with `watch` it watches the
-    new worker. With a model or an effort, the new worker has that one over its role's. With a message, the new
-    worker starts with it at the next run; without one, it waits for artifacts or messages."""
+    new worker. With a model or an effort, the new worker has that one over its role's; the model may be several,
+    separated by commas (workers.models_of). With a message, the new worker starts with it at the next run;
+    without one, it waits for artifacts or messages."""
     role, key = workers.parse_new(ref)
     spawned_by, parent = workers.spawned_by_env(env)
     if watch and parent is None:
@@ -60,18 +61,22 @@ def spawn(cfg: Config, state: State, ref: str, skills: list[str] = (), title: st
 
 # a worker's own model and effort
 
-def _settings_text(cfg: Config, row) -> str:
-    """The model and effort of the worker's session, and which of them are its own."""
-    settings = workers.settings_of(cfg, row)
-    return (f"model {settings.model}" + (" (its own)" if row["model"] else "")
-            + f"; effort {settings.effort or 'not set'}" + (" (its own)" if row["effort"] else ""))
+def _settings_text(cfg: Config, state: State, row) -> str:
+    """The model and effort of the worker's session, and which of them are its own. For a worker with several
+    models: all of them, and the one that a session would start with now."""
+    settings, models = workers.settings_of(cfg, state, row), workers.models_of(cfg, row)
+    own = " (its own)" if row["model"] else ""
+    model = f"model {settings.model}{own}" if len(models) == 1 else (
+        f"models {', '.join(models)}{own}, now {settings.model}")
+    return f"{model}; effort {settings.effort or 'not set'}" + (" (its own)" if row["effort"] else "")
 
 
 def set_settings(cfg: Config, state: State, ref: str, model: str | None = None, effort: str | None = None,
                  env: Mapping[str, str] = os.environ) -> list[str]:
-    """Give a worker its own model or effort, over its role's; the value `role` gives it its role's again. Claude
-    Code takes both when a session starts, so the change counts from the next start of the worker's session; until
-    then no messages are typed into its open window (workers.has_changes)."""
+    """Give a worker its own model or effort, over its role's; the value `role` gives it its role's again. The
+    model may be several, separated by commas (workers.models_of). Claude Code takes both when a session starts,
+    so the change counts from the next start of the worker's session; until then no messages are typed into its
+    open window (workers.has_changes)."""
     if model is None and effort is None:
         raise ConfigError(f"give --model, --effort or both; the value `{ROLE_SETTING}` gives the worker its role's "
                           "again")
@@ -80,12 +85,12 @@ def set_settings(cfg: Config, state: State, ref: str, model: str | None = None, 
     if model is not None:
         if not model.strip():
             raise ConfigError(f"--model: give a model, or `{ROLE_SETTING}` for the role's")
-        new["model"] = None if model.strip() == ROLE_SETTING else model.strip()
+        new["model"] = None if model.strip() == ROLE_SETTING else workers.own_models(model)
     if effort is not None:
         new["effort"] = None if effort.strip() == ROLE_SETTING else check_effort(effort.strip(), "--effort")
     state.set_worker_settings(row["id"], new["model"], new["effort"])
     row = state.worker(row["id"])
-    text = _settings_text(cfg, row)
+    text = _settings_text(cfg, state, row)
     who = workers.describe_spawner(state, workers.spawned_by_env(env)[0])
     log.info("%s: Model and effort set by %s: %s", workers.label(row), who, text)
     return [f"{workers.name(row)}: {text}",
@@ -236,7 +241,7 @@ def show(cfg: Config, state: State, ref: str) -> list[str]:
     if row["scheduled_at"]:
         lines.append(f"  scheduled turn: {_ago(row['scheduled_at'])}: {row['scheduled_reason']}")
     try:
-        lines.append(f"  {_settings_text(cfg, row)}")
+        lines.append(f"  {_settings_text(cfg, state, row)}")
     except ConfigError:  # its role is not in the config any more
         pass
     lines.append(f"  what it does: {doing(state, row)}")
@@ -529,7 +534,7 @@ def tell(cfg: Config, state: State, tmux: Tmux, refs: list[str], message: str,
         elif window and window.clients:
             lines.append(f"{workers.name(row)}: queued: a person is looking at its window; vahtovik types the "
                          "message in once they leave")
-        elif window and workers.has_changes(cfg, row):
+        elif window and workers.has_changes(cfg, state, row):
             lines.append(f"{workers.name(row)}: queued: its rules, skills, memory, model or effort changed, so it "
                          "gets the message in its next turn, which tells it what changed")
         elif window:

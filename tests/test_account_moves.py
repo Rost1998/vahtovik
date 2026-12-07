@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -147,6 +148,68 @@ def test_a_full_fable_limit_moves_a_fable_worker_and_leaves_an_opus_worker(proje
     until(lambda: len(project.calls()) == 3)
     assert project.calls()[2]["env"]["VAHTOVIK_ACCOUNT"] == "work"
     until(lambda: state.turn(turn_id)["finished_at"])
+
+
+SEVERAL = ROLE.replace("effort: xhigh", "effort: xhigh\nmodel: [fable, opus]")  # a role with two models
+
+
+def _working_on_fable(project, response: dict):
+    """A worker of a role with the models Fable and Opus, whose turn is in its window on Fable, on account `main`;
+    the Fable limit of account `work` is full. Returns (cfg, state, claude, tmux, worker row, turn id)."""
+    project.role("r1", SEVERAL)
+    project.account("main", usage=_usage(10, Fable=20))
+    project.account("work", usage=_usage(20, Fable=100))
+    cfg, state, claude = _checked(project)
+    give(project, artifact("a1", "g"))
+    tmux = Tmux(cfg)
+    project.queue({"mode": "interactive", **response})
+    turn_id, = worker_turn.run(cfg, state, claude, tmux, "run1")
+    until(lambda: state.active_worker("r1", "g")["session_id"])  # the session took its prompt
+    row = state.active_worker("r1", "g")
+    record = state.window_record(row["id"])
+    assert (record["account"], record["model"]) == ("main", "fable")
+    return cfg, state, claude, tmux, row, turn_id
+
+
+def _went_on_with_opus(project, state, row, turn_id) -> None:
+    """Check that the worker's session went on in a new window with Opus, on the same account, in the same turn."""
+    until(lambda: len(project.calls()) == 2)
+    call = project.calls()[1]
+    assert call["args"][call["args"].index("--resume") + 1] == row["session_id"]
+    assert call["args"][call["args"].index("--model") + 1] == "opus"
+    assert call["env"]["VAHTOVIK_ACCOUNT"] == "main" and call["env"]["VAHTOVIK_TURN"] == turn_id
+    assert call["prompt"].startswith("vahtovik: your session runs with the model `opus` now, because the usage "
+                                     "limit of the model `fable` is full. Nothing else changed:")
+    record = state.window_record(row["id"])
+    assert (record["account"], record["model"], record["failure"]) == ("main", "opus", None)
+
+
+def test_a_working_worker_goes_on_with_its_next_model_when_no_account_can_take_the_first(project, caplog):
+    cfg, state, claude, tmux, row, turn_id = _working_on_fable(project, {"hang": True})
+    assert account_moves.move_workers(cfg, state, tmux, claude) == 0  # Fable is free on its account
+    project.account("main", usage=_usage(10, Fable=100))  # now Fable is full on every account
+    _checked(project)
+    project.queue(turn_answer([work_log()]))
+    assert account_moves.move_workers(cfg, state, tmux, claude) == 1
+    _went_on_with_opus(project, state, row, turn_id)
+    assert account_moves.move_workers(cfg, state, tmux, claude) == 0  # Opus is free there: it stays
+    until(lambda: state.turn(turn_id)["finished_at"])
+    assert state.turn(turn_id)["ok"] == 1 and state.worker(row["id"])["status"] == "finished"
+    assert state.rows("SELECT attempts FROM artifacts WHERE worker = ?", row["id"])[0]["attempts"] == 0
+    assert json.loads(state.worker(row["id"])["seen"])["settings"] == "opus/xhigh"  # the agent was told its model
+    assert ("Went on in the same turn with the model `opus`, since no Claude account can take its session on "
+            "`fable`: resumed session") in caplog.text
+
+
+def test_a_worker_that_stops_at_the_limit_of_its_model_goes_on_with_the_next_one(project):
+    cfg, state, claude, tmux, row, turn_id = _working_on_fable(project, {"stop_failure": "rate_limit"})
+    until(lambda: state.window_record(row["id"])["failure"] == "rate_limit")
+    project.account("main", usage=_usage(10, Fable=100))  # vahtovik's last check saw 20%: it asks again at once
+    project.queue(turn_answer([work_log()]))
+    assert account_moves.move_workers(cfg, state, tmux, claude) == 1
+    _went_on_with_opus(project, state, row, turn_id)
+    until(lambda: state.turn(turn_id)["finished_at"])
+    assert state.turn(turn_id)["ok"] == 1
 
 
 def test_a_failed_fable_print_session_runs_again_on_an_account_with_free_fable(project):

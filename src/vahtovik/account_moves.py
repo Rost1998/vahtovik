@@ -4,6 +4,9 @@
   moved: vahtovik closes the window and opens the session again on another account, with a fixed message to go on.
   The conversation is the same, and a move is not a failed attempt. A worker that is idle and done only has its
   window closed: its next turn takes an account as any turn does.
+- A worker with several models (workers.models_of) whose model no account can take goes on the same way with the
+  next of its models that an account can take: that may be the same account, when only the limit of the one
+  model is full.
 - A session of vahtovik's own that fails for its account's reasons runs again at once on another account.
 - When no account can take new work, vahtovik says so once, and moves the stopped workers as soon as one can.
 
@@ -35,11 +38,14 @@ STATUS_ERRORS = {429: "rate_limit", 402: "billing_error", 401: "authentication_f
 STOPPED = "stopped at a limit"  # a window's failure once vahtovik found that its account could not go on
 DONE = ("finished", "scheduled", "waiting")  # statuses of an agent that is done, once it is idle
 CLOSE_WAIT = 10.0  # seconds for a closed window to let go of its worker
-MOVED = ("vahtovik: your session runs on another Claude account now, because the usage limit of the earlier one is "
-         "full. Nothing else changed: your conversation, your folder and your task are the same. Go on where you "
+GO_ON = ("Nothing else changed: your conversation, your folder and your task are the same. Go on where you "
          "stopped. If a command or background work was running, check what became of it first. Then finish by your "
          "rules, and end with `vahtovik turn finished`, `vahtovik turn scheduled`, `vahtovik turn waiting --question "
          "\"...\"` or `vahtovik turn background --reason \"...\"`.")
+MOVED = ("vahtovik: your session runs on another Claude account now, because the usage limit of the earlier one is "
+         "full. " + GO_ON)
+MOVED_MODEL = ("vahtovik: your session runs with the model `{model}` now, because the usage limit of the model "
+               "`{before}` is full. " + GO_ON)
 
 
 def full(cfg: Config, state: State, name: str, model: str | None = None, now: datetime | None = None) -> bool:
@@ -135,12 +141,13 @@ def stopped_at_limit(cfg: Config, state: State, tmux: Tmux, claude: Claude, row,
 
 
 def move(cfg: Config, state: State, tmux: Tmux, claude: Claude, row, window: Window, account: str) -> int:
-    """Close the worker's window, and open its session again on another account unless its agent was done.
-    Returns 1 if the window was closed, 0 if the worker has to wait."""
+    """Close the worker's window, and open its session again unless its agent was done: on another account, or
+    with the next of the worker's models that an account can take (workers.settings_of). Returns 1 if the window
+    was closed, 0 if the worker has to wait."""
     label, record = workers.label(row), state.window_record(row["id"])
     done = bool(row["idle"]) and row["status"] in DONE
-    if not done and accounts.pick(cfg, state, model=workers.settings_of(cfg, row).model) is None:
-        return 0  # no account can take a session of its model now: a later run moves it
+    if not done and workers.waits(cfg, state, row):
+        return 0  # no account can take a session with any of its models now: a later run moves it
     if not done and not claude.session_exists(row["session_id"]):
         return 0  # its session has not taken its first prompt yet, so there is no conversation to go on with
     tmux.close(window.id)
@@ -153,17 +160,28 @@ def move(cfg: Config, state: State, tmux: Tmux, claude: Claude, row, window: Win
         return 1
     try:
         spec, note = workers.spec_for(cfg, claude, state, row)
-        spec.prompt = f"{note}\n\n{MOVED}" if note else MOVED
+        before, model = record["model"], spec.settings.model
+        other = bool(before) and accounts.setting(before) != accounts.setting(model)
+        moved = MOVED_MODEL.format(model=model, before=before) if other else MOVED
+        spec.prompt = f"{note}\n\n{moved}" if note else moved
         turn = state.latest_turn(row["id"])
         if turn and not turn["finished_at"]:
             spec.env["VAHTOVIK_TURN"] = turn["id"]  # the agent ends the same turn
+            if other and turn["snapshot"]:  # the agent knows its model now: its next turn names only a change
+                state.set_turn_snapshot(turn["id"], {**json.loads(turn["snapshot"]),
+                                                     "settings": workers.settings_key(spec.settings)})
         window_id = windows.launch(cfg, state, tmux, claude, spec, record["purpose"] or "resume", record["turn_id"])
     except (ConfigError, knowledge.SkillError, TmuxError) as exc:
         log.error("%s: Closed the session window on the full Claude account %s, but could not open the session "
                   "again: %s; the watchdog will", label, account, exc)
         return 1
-    log.warning("%s: Moved the session from Claude account %s, which is full, to account %s: %s, tmux window %s",
-                label, account, spec.account, workers.describe(spec, note), window_id)
+    if other:
+        log.warning("%s: Went on in the same turn with the model `%s`, since no Claude account can take its "
+                    "session on `%s`: %s, tmux window %s", label, model, before, workers.describe(spec, note),
+                    window_id)
+    else:
+        log.warning("%s: Moved the session from Claude account %s, which is full, to account %s: %s, tmux window "
+                    "%s", label, account, spec.account, workers.describe(spec, note), window_id)
     return 1
 
 

@@ -18,7 +18,8 @@ Which account a session gets (pick):
 - New work, a worker turn or a monitoring session, starts only on an account below `usage.switch_at` percent,
   for the session's model. vahtovik keeps a current account per model setting, and stays on it until it reaches
   that line, since a change of account loses Claude's prompt cache; then it takes the account with the most free
-  usage. When every account is at the line for a model, work on that model waits.
+  usage. When every account is at the line for a model, work on that model waits. A worker with several models
+  goes on with the next one of them that an account can take (takes, workers.settings_of).
 - vahtovik's own sessions, channel answers and the watchdog, and a session that a person opens, take the same
   account; when none is below the line, they take one below 100 percent: the reserve.
 - An account without usage numbers counts as free, until a session on it hits the limit (hold).
@@ -279,14 +280,29 @@ def in_use(cfg: Config, state: State) -> list[str]:
     return [name for name in usable(cfg) if not muted(state, name)]
 
 
+def _levels(cfg: Config, state: State, model: str | None, now: datetime) -> dict[str, float | None]:
+    """How full each account that may get a session now is, for a session with this model setting (level)."""
+    return {name: level(cfg, state, name, model, now) for name in in_use(cfg, state) if not held(state, name, now)}
+
+
+def takes(cfg: Config, state: State, reserve: bool = False, model: str | None = None,
+          now: datetime | None = None) -> bool:
+    """Whether an account can take a session with this model setting that starts now. It says what pick would,
+    and chooses no account, so it changes nothing."""
+    if cfg.claude.auth != "subscription":
+        return True
+    line = 100 if reserve else cfg.usage.switch_at
+    levels = _levels(cfg, state, model, now or datetime.now(timezone.utc))
+    return any(percent is None or percent < line for percent in levels.values())
+
+
 def pick(cfg: Config, state: State, reserve: bool = False, model: str | None = None,
          now: datetime | None = None) -> str | None:
     """The account for a session with this model setting that starts now, or None when it has to wait. `reserve`:
     the session is one of vahtovik's own or a person opened it, so it may use the last percents of an account.
     Among the accounts below the line, the highest priority wins; among those, the current one stays; then the one
     with the most free usage."""
-    now = now or datetime.now(timezone.utc)
-    levels = {name: level(cfg, state, name, model, now) for name in in_use(cfg, state) if not held(state, name, now)}
+    levels = _levels(cfg, state, model, now or datetime.now(timezone.utc))
     free = [name for name, percent in levels.items() if percent is None or percent < cfg.usage.switch_at]
     first = [name for name in free if priority(state, name) == max(priority(state, n) for n in free)]
     before = current(state, model)

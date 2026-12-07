@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import accounts, context_file, journal, knowledge, memory
 from .claude_session import Claude, SessionSpec
-from .config import NAME, Config, ConfigError, Role, StageSettings, check_effort
+from .config import NAME, Config, ConfigError, Role, StageSettings, check_effort, parse_models
 from .state import State
 from .tmux import Tmux
 from .util import LockBusy, file_lock, headings_down, human, render, schema_path
@@ -152,8 +152,9 @@ def spawned_by_env(env: dict[str, str]) -> tuple[str, str | None]:
 
 def create(cfg: Config, state: State, role_name: str, key: str, title: str, spawned_by: str,
            parent: str | None = None, skills: list[str] = (), model: str | None = None, effort: str | None = None):
-    """A new worker, with its folder; with a model or an effort, it has that one over its role's. Raises
-    ConfigError if the role has an active worker with this key."""
+    """A new worker, with its folder; with a model or an effort, it has that one over its role's. The model may
+    be several, separated by commas (models_of). Raises ConfigError if the role has an active worker with this
+    key."""
     role = cfg.role(role_name)
     key = check_key(key)
     existing = state.active_worker(role.name, key)
@@ -164,7 +165,7 @@ def create(cfg: Config, state: State, role_name: str, key: str, title: str, spaw
         raise ConfigError(f"unknown skill {', '.join(missing)}; skills: {', '.join(knowledge.available(cfg)) or 'none'}")
     if parent is not None and state.worker(parent) is None:
         raise ConfigError(f"unknown parent worker {parent}")
-    model, effort = (model or "").strip() or None, check_effort(effort or None, "--effort")
+    model, effort = own_models(model), check_effort(effort or None, "--effort")
     worker_id = new_id(state)
     title = title.strip() or key
     state.add_worker(worker_id, role.name, key, title, list(dict.fromkeys(skills)), spawned_by, parent, model, effort)
@@ -193,13 +194,44 @@ def role_of(cfg: Config, row) -> Role:
     return cfg.roles[row["role"]]
 
 
-def settings_of(cfg: Config, row) -> StageSettings:
-    """The model and effort of the worker's session: its own, over its role's, over vahtovik.yaml's."""
-    return cfg.stage("worker", role_of(cfg, row), row["model"], row["effort"])
+def own_models(raw: str | None) -> str | None:
+    """A worker's own models as its record keeps them: `fable, opus`; None: its role's."""
+    return ", ".join(parse_models((raw or "").strip(), "--model")) or None
+
+
+def models_of(cfg: Config, row) -> list[str]:
+    """The worker's models, the preferred one first: its own, else its role's, else the one of vahtovik.yaml. Its
+    own replace its role's."""
+    role = role_of(cfg, row)
+    return parse_models(row["model"], "model") or role.models or [cfg.stage("worker", role).model]
+
+
+def settings_of(cfg: Config, state: State, row, reserve: bool = False) -> StageSettings:
+    """The model and effort that a session of the worker starts with now. The model is the first of the worker's
+    models (models_of) that a Claude account can take now, so a worker with several goes on while the limit of
+    one of them is full, and goes back to the first one when it can; with none that an account can take, it is
+    the first one, and the session waits (waits). The effort is the worker's own, over its role's, over
+    vahtovik.yaml's. `reserve`: a person asked for the session (accounts.pick)."""
+    models = models_of(cfg, row)
+    model = models[0]
+    if len(models) > 1:
+        model = next((m for m in models if accounts.takes(cfg, state, reserve, m)), model)
+    return cfg.stage("worker", role_of(cfg, row), model, row["effort"])
+
+
+def waits(cfg: Config, state: State, row, reserve: bool = False) -> str | None:
+    """Why no session of the worker can start now, or None when one can: no Claude account can take a session
+    with any of its models."""
+    return accounts.waits(cfg, state, reserve, settings_of(cfg, state, row, reserve).model)
 
 
 def settings_text(settings: StageSettings) -> str:
     return f"the model `{settings.model}`" + (f" and the effort `{settings.effort}`" if settings.effort else "")
+
+
+def settings_key(settings: StageSettings) -> str:
+    """The model and effort of a session, as a snapshot keeps them."""
+    return f"{settings.model}/{settings.effort}"
 
 
 def skills_of(cfg: Config, row) -> tuple[list[knowledge.Skill], list[str]]:
@@ -265,14 +297,13 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-def snapshot(cfg: Config, row, found: list[knowledge.Skill]) -> dict[str, str]:
+def snapshot(cfg: Config, row, found: list[knowledge.Skill], settings: StageSettings) -> dict[str, str]:
     """The worker's per-session information as hashes: the general worker rules, its role's rules, each of its
-    skills, and its role's memory, as a whole and entry by entry. And the model and effort of its session, as
-    they are."""
+    skills, and its role's memory, as a whole and entry by entry. And the model and effort that its session starts
+    with (`settings`), as they are."""
     role = role_of(cfg, row)
     rules = knowledge.worker_rules(cfg)
-    settings = settings_of(cfg, row)
-    snap = {"rules": _hash(rules.body), "role": _hash(role.body), "settings": f"{settings.model}/{settings.effort}",
+    snap = {"rules": _hash(rules.body), "role": _hash(role.body), "settings": settings_key(settings),
             "memory": _hash(role.memory_md.read_text() if role.memory_md.is_file() else "")}
     snap.update({f"skill:{s.name}": _hash(s.skill_md.read_text()) for s in found if s.dir != rules.dir})
     snap.update({f"memory:{number}": _hash(text) for number, text in memory.entries(role).items()})
@@ -310,24 +341,26 @@ def status_note(cfg: Config, state: State, row, spec: SessionSpec, found: list[k
 
     The per-session information is in the worker's CLAUDE.md, as text or as the path of a file, and Claude Code
     loads that file at every start of the session. So a turn's prompt only says what changed: the role's rules,
-    a skill, entries of the role's memory, or the general worker rules. Claude Code keeps a session's system
+    a skill, entries of the role's memory, the general worker rules, or the session's model and effort: also
+    when vahtovik took another of the worker's models (settings_of). Claude Code keeps a session's system
     prompt as it was at its creation, and ignores a new one on resume, so for a change of those rules the agent
     is told to read their file. The first turn of a session tells the agent to read the memory.
 
     worker_status.declare makes the snapshot the worker's `seen` when the turn ends well, so a failed turn's retry
     says the same again."""
-    snap = snapshot(cfg, row, found)
+    snap = snapshot(cfg, row, found, spec.settings)
     seen = json.loads(row["seen"]) if row["seen"] and spec.mode == "resume" else None
     if seen is None:
         role = role_of(cfg, row)
         return (READ_MEMORY.format(path=role.memory_md) if memory.entries(role) else None), snap
-    lines = _changes(cfg, row, seen, snap, found)
+    lines = _changes(cfg, row, seen, snap, found, spec.settings)
     if not lines:
         return None, snap
     return "Changed since your last turn:\n" + "\n".join(f"- {line}" for line in lines), snap
 
 
-def _changes(cfg: Config, row, seen: dict, snap: dict, found: list[knowledge.Skill]) -> list[str]:
+def _changes(cfg: Config, row, seen: dict, snap: dict, found: list[knowledge.Skill],
+             settings: StageSettings) -> list[str]:
     lines = []
     if seen.get("rules") != snap["rules"]:
         lines.append(RULES_CHANGED.format(path=knowledge.worker_rules(cfg).skill_md))
@@ -344,19 +377,20 @@ def _changes(cfg: Config, row, seen: dict, snap: dict, found: list[knowledge.Ski
             lines.append(f"The skill `{skill}` changed: read `{paths[key]}` again before you use it.")
     lines += filter(None, [_memory_changes(cfg, row, seen, snap)])
     if seen.get("settings", snap["settings"]) != snap["settings"]:  # a `seen` of an earlier vahtovik has none
-        lines.append(SETTINGS_CHANGED.format(settings=settings_text(settings_of(cfg, row))))
+        lines.append(SETTINGS_CHANGED.format(settings=settings_text(settings)))
     return lines
 
 
-def has_changes(cfg: Config, row) -> bool:
+def has_changes(cfg: Config, state: State, row) -> bool:
     """Whether the worker's next turn will tell it of changes (status_note). The open window of such a worker
     still holds the CLAUDE.md, the model and the effort of its start, so nothing is typed into it: its messages
-    wait for that turn."""
+    wait for that turn. That turn starts with the model that an account can take then (settings_of)."""
     if not row["seen"]:
         return False
     try:
         found, _ = skills_of(cfg, row)
-        return bool(_changes(cfg, row, json.loads(row["seen"]), snapshot(cfg, row, found), found))
+        settings = settings_of(cfg, state, row)
+        return bool(_changes(cfg, row, json.loads(row["seen"]), snapshot(cfg, row, found, settings), found, settings))
     except (ConfigError, knowledge.SkillError, OSError):
         return False
 
@@ -364,14 +398,17 @@ def has_changes(cfg: Config, row) -> bool:
 def spec_for(cfg: Config, claude: Claude, state: State, row, force_new: bool = False,
              reserve: bool = False) -> tuple[SessionSpec, str | None]:
     """Prepare the worker's folder and build its session spec. Returns (spec, note for the prompt or None). The
-    session gets the Claude account that accounts.pick gives for its model; `reserve`: a person asked for the
-    session. Raises accounts.Waits when no account can take it now."""
-    settings, account = settings_of(cfg, row), None
+    session gets the first of the worker's models that a Claude account can take (settings_of), and the account
+    that accounts.pick gives for it; `reserve`: a person asked for the session. Raises accounts.Waits when no
+    account can take it now."""
+    settings, account = settings_of(cfg, state, row, reserve), None
     if cfg.claude.auth == "subscription":
         account = accounts.pick(cfg, state, reserve, settings.model)
         if account is None:
-            raise accounts.Waits(f"sessions on `{accounts.setting(settings.model)}` wait: "
+            names = "`, `".join(dict.fromkeys(accounts.setting(m) for m in models_of(cfg, row)))
+            raise accounts.Waits(f"sessions on `{names}` wait: "
                                  + (accounts.waits(cfg, state, reserve, settings.model) or "no Claude account"))
+    _log_switch(cfg, state, row, settings, reserve)
     found = prepare(cfg, state, row)
     stored = row["session_id"]
     spec = SessionSpec(
@@ -392,6 +429,24 @@ def spec_for(cfg: Config, claude: Claude, state: State, row, force_new: bool = F
     spec.system_prompt = knowledge.worker_rules(cfg).body
     state.set_seen(row["id"], None)  # the new session has read nothing yet (see status_note)
     return spec, NEW_FOR_EXISTING if stored else None
+
+
+def _log_switch(cfg: Config, state: State, row, settings: StageSettings, reserve: bool) -> None:
+    """The journal's line when a worker with several models starts a session with another of them than its last
+    window had."""
+    models, record = models_of(cfg, row), state.window_record(row["id"])
+    before = record["model"] if record else None
+    if len(models) < 2 or settings.model == before:
+        return
+    if settings.model == models[0]:
+        if before in models:
+            log.info("%s: Works on `%s` again, the first of its models", label(row), settings.model)
+        return
+    why = "; ".join(f"sessions on `{accounts.setting(m)}`: "
+                    f"{accounts.waits(cfg, state, reserve, m) or 'no Claude account can take them'}"
+                    for m in models[:models.index(settings.model)])
+    log.warning("%s: Works on `%s` now, the next of its models (%s): %s", label(row), settings.model,
+                ", ".join(models), why)
 
 
 def describe(spec: SessionSpec, note: str | None) -> str:

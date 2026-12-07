@@ -69,7 +69,7 @@ def typed_text(cfg: Config, state: State, row, window: Window) -> tuple[list, st
     row = state.worker(row["id"])
     if not messages or window.clients or not row["idle"] or row["status"] == "maintenance":
         return None
-    if windows.age(state, row["id"]) < STARTING or workers.has_changes(cfg, row):
+    if windows.age(state, row["id"]) < STARTING or workers.has_changes(cfg, state, row):
         return None
     # With the time: a session has no clock, and the agent dates its Work log entry by it.
     text = " ".join(" ".join(f"{prefix(state, m['sender'], row)} [{human()}] {m['text']}".split()) for m in messages)

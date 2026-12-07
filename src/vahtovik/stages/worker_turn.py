@@ -12,7 +12,7 @@ import json
 import logging
 import uuid
 
-from .. import accounts, context_file, inbox, knowledge, windows, worker_status, workers
+from .. import context_file, inbox, knowledge, windows, worker_status, workers
 from ..claude_session import Claude
 from ..config import Config, ConfigError
 from ..state import State
@@ -68,15 +68,15 @@ def run(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str,
 
 
 def _no_account(cfg: Config, state: State, row) -> str | None:
-    """Why no Claude account can take a session of the worker's model now, or None when one can."""
-    return accounts.waits(cfg, state, model=workers.settings_of(cfg, row).model)
+    """Why no Claude account can take a session with any of the worker's models now, or None when one can."""
+    return workers.waits(cfg, state, row)
 
 
 def models_due(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = None) -> list[str]:
-    """The model settings of the workers that wait for a turn in a new window."""
+    """The model settings that the workers which wait for a turn in a new window would start with."""
     open_windows = {w.worker for w in tmux.windows()}
     rows = [state.worker(worker_id) for worker_id in state.pending_workers(MAX_ATTEMPTS, roles)]
-    return [workers.settings_of(cfg, row).model for row in rows
+    return [workers.settings_of(cfg, state, row).model for row in rows
             if row["role"] in cfg.roles and row["id"] not in open_windows]
 
 

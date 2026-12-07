@@ -894,7 +894,8 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("ref", help="the new worker: <role>/<key>")
     w.add_argument("--title", help="its title (default: its key)")
     w.add_argument("--skill", action="append", default=[], help="an extra skill of knowledge/skills; repeat for each")
-    w.add_argument("--model", help="its own model, over its role's, for example sonnet, opus or fable")
+    w.add_argument("--model", help="its own model, over its role's, for example sonnet, opus or fable; or several, "
+                                   "such as fable,opus: it works with the first one that a Claude account can take")
     w.add_argument("--effort", help=f"its own effort, over its role's: {', '.join(EFFORTS)}")
     w.add_argument("--message", help="its task: it starts with this message at the next run")
     w.add_argument("--watch", action="store_true",
@@ -903,7 +904,9 @@ def build_parser() -> argparse.ArgumentParser:
     w = worker_sub.add_parser("set", help="give a worker its own model or effort, over its role's; it counts from "
                                           "the next start of its session")
     w.add_argument("ref", metavar="worker")
-    w.add_argument("--model", help="a model, for example sonnet, opus or fable; `role`: its role's again")
+    w.add_argument("--model", help="a model, for example sonnet, opus or fable; or several, such as fable,opus: it "
+                                   "works with the first one that a Claude account can take; `role`: its role's "
+                                   "again")
     w.add_argument("--effort", help=f"{', '.join(EFFORTS)}; `role`: its role's again")
     w.set_defaults(func=cmd_worker_set)
     w = worker_sub.add_parser("watch", help="make a worker watch other workers: vahtovik tells it each time one of "
