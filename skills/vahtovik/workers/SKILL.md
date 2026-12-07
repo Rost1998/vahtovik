@@ -22,7 +22,7 @@ uv run vahtovik worker spawn <role>/<key> --title "<title>" --message "<the task
 - Choose the role whose description fits the task, and a key that names it: lowercase words joined by hyphens. If a poller feeds the role, use its key rule, so monitoring puts later artifacts of that kind there.
 - `--message` is the worker's task: write it so it stands on its own: what to do, why, what is known, and where to report if the role's rules do not say. The worker starts with it at the next run. Without `--message`, the worker waits for artifacts or a message.
 - `--skill` gives this worker an extra skill of `knowledge/skills`, besides its role's.
-- `--model` and `--effort` give this worker its own model or effort, over its role's (see Model and effort).
+- `--model` and `--effort` give this worker its own model or effort, over its role's (see Model and effort). `--model` takes several, such as `fable,opus`.
 - The command prints the new worker's name. Its record says that the person spawned it, or the channel when you answer through one. `--watch` is only for workers that spawn workers: to make a worker watch the new one, use `worker watch` afterwards.
 
 ## Model and effort
@@ -33,6 +33,7 @@ uv run vahtovik worker set <worker> [--model <model>] [--effort <effort>]
 
 - A worker works with its role's model and effort (`ROLE.md`, else `vahtovik.yaml`), unless it has its own from its spawn or from this command. `uv run vahtovik worker show <worker>` shows what it works with, and which of the two are its own.
 - A model is an alias, such as `sonnet`, `opus` or `fable`, or a full model id; vahtovik does not check it, and a wrong one fails the worker's session at its start. An effort is `low`, `medium`, `high`, `xhigh` or `max`. The value `role` gives the worker its role's again.
+- Several models, such as `--model fable,opus` or `model: [fable, opus]` in the role: the worker's session starts with the first one that a Claude account can take now. So it goes on with the next model while the usage limit of the first one is full, also in the middle of a turn, and goes back when the limit has reset. A worker's own models replace its role's: with one model of its own, it waits while that model's limit is full. `worker show` shows the models and the one in use now.
 - To change all workers of a role, change the role (`skills/vahtovik/roles/SKILL.md`), not each worker.
 - The change counts from the next start of the worker's session. A turn that works now keeps the earlier ones, and so does a window that is still open: messages to the worker wait for its next turn, whose prompt names the new model and effort.
 - A stronger model or a higher effort costs more, and uses more of the Claude plan's usage limits: say so before you set one. Workers can run this command too, for themselves and for other workers.

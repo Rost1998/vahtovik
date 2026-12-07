@@ -2,7 +2,7 @@
 description: Follows one minor version line of uv, the Python package manager. Assesses each new release and reports it.
 skills: [web-page, file]
 # skills: [web-page, file, telegram]   # with telegram, it reports to a chat too; knowledge/credentials/telegram.env holds the bot and the chat
-# model: opus                           # the model and effort of its workers
+# model: opus                           # the model and effort of its workers; or several models: [fable, opus]
 # effort: high
 ---
 

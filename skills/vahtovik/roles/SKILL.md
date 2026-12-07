@@ -28,6 +28,7 @@ description: <one line: what a worker of this role does; pollers and other worke
 skills: [web-page, telegram]   # specialized skills of knowledge/skills; the shared ones come by themselves
 credentials: [telegram-ops]    # optional: more files of knowledge/credentials, over its skills' own
 model: opus                    # optional: the model and effort of its workers; vahtovik.yaml's by default
+                               # several models, the preferred one first: model: [fable, opus]
 effort: high                   # low, medium, high, xhigh or max
 ---
 ```
@@ -43,6 +44,8 @@ Then the working rules, as plain instructions to the worker:
 Workers write only inside their folder. If the role needs them to act outside it, for example to change a file elsewhere or run a command, say so plainly in the rules. Do not repeat what vahtovik already tells them: sessions, `context.md`, `vahtovik turn`, spawning.
 
 A role does not choose a Claude account: every session takes one from the accounts that the person added, by their usage (`skills/vahtovik/SKILL.md`, Accounts).
+
+With several models, a worker's session starts with the first one that a Claude account can take now. So its workers go on with the next model while the usage limit of the first one is full, and go back when it has reset (`README.md`, Several models). Name a second model when the work may go on with a weaker one; name one model when it must not.
 
 ## 3. Check
 

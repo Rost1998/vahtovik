@@ -77,7 +77,7 @@ A role says what a worker is and how it works: `roles/<role>/ROLE.md`.
 description: Follows one minor version line of uv. Assesses each new release and reports it.
 skills: [web-page, file]       # specialized skills; the shared ones come by themselves
 credentials: [telegram-ops]    # optional: more credential files
-model: opus                    # optional: the model and effort of its workers
+model: opus                    # optional: the model and effort of its workers; or several models: [fable, opus]
 effort: high
 ---
 
@@ -126,6 +126,23 @@ A worker works with its role's model and effort, unless it has its own:
 The two are separate: a worker with only its own effort has its role's model. You, the vahtovik agent and every worker can run both commands, so a worker can change its own model and effort, and those of other workers. `vahtovik worker show <worker>` shows what a worker works with, and which of the two are its own.
 
 Claude Code takes the model and effort when a session starts, so a change counts from the next start of the worker's session. A turn that works now keeps the earlier ones. So does a window that is still open: vahtovik types no messages into it, and they come with the worker's next turn, whose prompt names the new model and effort. The same holds when a role or `vahtovik.yaml` changes the model or effort. vahtovik does not check a model's name: a wrong one fails the session at its start.
+
+### Several models
+
+A role, or one worker, may name several models, the preferred one first:
+
+- a role, in `ROLE.md`: `model: [fable, opus]`;
+- one worker: `--model fable,opus`, at its spawn or with `worker set`. A worker's own models replace its role's, so a worker with one model of its own has no other one.
+
+**A worker's session starts with the first of its models that a Claude account can take now** (see Claude accounts). So the worker goes on while the usage limit of one model is full:
+
+- **At the start of a turn**, vahtovik takes the first model that has an account below the line for new work. Once the limit of the first model has reset, the next start of the session is on that model again.
+- **In the middle of a turn**, when the session stops at a limit, or its account is full for its model, vahtovik first looks for another account with the same model. If there is none, it opens the same session again with the next model, in the same turn, with a fixed message that names the model. A turn that works is not moved back to the first model.
+- **When no account can take any of its models**, the worker waits, as a worker with one model does.
+
+The worker's prompt names the model each time it changes. The journal has a line at each change, and `vahtovik worker show <worker>` shows the models and the one in use now. The effort is the same for every model.
+
+This helps when the limit of a single model is full, such as the weekly Fable limit. The 5-hour limit and the weekly limit for all models count for every model. A change of model loses Claude's prompt cache, as a change of account does. Monitoring sessions, channel answers and the watchdog have one model each.
 
 ### What a worker session is told, and where
 
@@ -350,9 +367,9 @@ Run again for an account that exists, the command does only what is missing. `--
 - **Among the accounts below the line, the highest priority wins** (see Priority and muting). The current account stays only among accounts of the same priority.
 - **The last percents are a reserve for vahtovik's own sessions:** channel answers, the watchdog, and a session that you open with `vahtovik open`. They take the same account as new work. When no account is below the line, they take one below 100 percent.
 - **A worker keeps its conversation when its next turn runs on another account.** Its cost goes on in the same total.
-- **A worker that is already working is not moved at the line.** It may use the last percents too. When a limit that counts for it is at 100 percent, or its session stops at a limit, the next run moves it: vahtovik closes its window and opens the same session again on another account, with a fixed message to go on where it stopped. The turn stays the same turn, and nothing counts as failed. A worker whose agent was done only has its window closed. vahtovik never moves a window that you are looking at.
+- **A worker that is already working is not moved at the line.** It may use the last percents too. When a limit that counts for it is at 100 percent, or its session stops at a limit, the next run moves it: vahtovik closes its window and opens the same session again on another account, with a fixed message to go on where it stopped. The turn stays the same turn, and nothing counts as failed. A worker whose agent was done only has its window closed. vahtovik never moves a window that you are looking at. When no account can take the session's model, a worker with several models goes on with the next of them (see Several models).
 - **A session of vahtovik's own that fails on a full account runs again at once on another one:** a monitoring session, a channel answer, or the watchdog's check.
-- **When every account is at the line for a model, new work on that model waits.** Its turns do not start and its sources are not monitored; nothing counts as failed, and the sources stay due. Work on another model goes on: Fable work can wait while Opus work runs. The `notices` channels get one message that names the model setting, with each account's limits at the line and when they reset, and one more when that work starts again. The journal and `vahtovik status` say it too. A worker that stopped at a limit waits in its window, and is moved as soon as an account can take it.
+- **When every account is at the line for a model, new work on that model waits.** Its turns do not start and its sources are not monitored; nothing counts as failed, and the sources stay due. Work on another model goes on: Fable work can wait while Opus work runs, and a worker with several models starts on the next of them (see Several models). The `notices` channels get one message that names the model setting, with each account's limits at the line and when they reset, and one more when that work starts again. The journal and `vahtovik status` say it too. A worker that stopped at a limit waits in its window, and is moved as soon as an account can take it.
 - **An account without usage numbers counts as free.** That is an account whose login has ended: its token still works, so vahtovik still uses it, and leaves it only when a session on it hits the limit. Then the account rests for an hour. vahtovik warns the `notices` channels 5 days and 1 day before a login ends, and when it has ended. Renew it with `vahtovik account add <name> --login`.
 
 How vahtovik knows that an account is full: by its usage numbers. It asks for them at every usage check, and at once when a session on the account fails. Claude Code tells vahtovik when a request of a worker session failed, and of what kind the failure was; the watchdog also names a session that stands at a limit screen. vahtovik reads no error text. It takes Claude Code's word only for an account without usage numbers, and for a token that Claude rejects: such an account rests for an hour, the journal says so, and you make a new token with `vahtovik account add <name> --token` if it goes on.
@@ -397,7 +414,7 @@ The second column says who wrote the line: a timer run, an `interactive` session
 
 ## Configuration
 
-- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the default model and effort (`opus`, the newest Opus, and `high`), model, effort and dollar cap per stage (`monitor`, `worker`, `watchdog`, `input`), how many worker turns work at once (`claude.parallel_turns`), the watchdog's pace and notices, the warnings about the usage limits of the Claude accounts and the line at which new work moves to another account (`usage`), where notices go (`notices`), and vahtovik's channels. A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). The watchdog and input channels belong to neither, so only `vahtovik.yaml` sets them.
+- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the default model and effort (`opus`, the newest Opus, and `high`), model, effort and dollar cap per stage (`monitor`, `worker`, `watchdog`, `input`), how many worker turns work at once (`claude.parallel_turns`), the watchdog's pace and notices, the warnings about the usage limits of the Claude accounts and the line at which new work moves to another account (`usage`), where notices go (`notices`), and vahtovik's channels. A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). A role or a worker may name several models (see Several models). The watchdog and input channels belong to neither, so only `vahtovik.yaml` sets them.
 - `knowledge/`, `roles/`, `pollers/`: see above. `paths: {data, knowledge, skills, roles, pollers}` in `vahtovik.yaml` can move these folders.
 - `knowledge/credentials/*.env`: all secrets; see The knowledge layer.
 
@@ -435,8 +452,8 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 | `run [--poller P] [--stage input\|monitor\|workers\|deliver] [--force] [--dry-run]` | one cycle; `--force` reads every input channel and monitors every source, whatever their schedules; `--poller` monitors only that poller, starts only the turns of its roles' workers, and leaves the input channels out; `--dry-run` makes vahtovik's channels, and the `send` scripts that the run's workers report with, print instead of send |
 | `open WORKER [--new-session]` | show a worker's session window, starting the session if it is not running |
 | `turn finished\|scheduled\|waiting\|background [--importance I] [--summary S] [--question Q ...] [--reason R] [--after 6h] [--at 08:00] [--check-after 30m]` | for agents: end a turn with the worker's status |
-| `worker spawn ROLE/KEY [--title T] [--skill S ...] [--model M] [--effort E] [--message M] [--watch]` | spawn a worker; inside a worker, that worker is its parent, and watches it with `--watch`; with a message, it starts with it at the next run; `--model` and `--effort` give it its own, over its role's |
-| `worker set WORKER [--model M] [--effort E]` | give a worker its own model or effort, over its role's, from the next start of its session; the value `role` gives it its role's again |
+| `worker spawn ROLE/KEY [--title T] [--skill S ...] [--model M] [--effort E] [--message M] [--watch]` | spawn a worker; inside a worker, that worker is its parent, and watches it with `--watch`; with a message, it starts with it at the next run; `--model` and `--effort` give it its own, over its role's; `--model` takes several, such as `fable,opus` |
+| `worker set WORKER [--model M] [--effort E]` | give a worker its own model or effort, over its role's, from the next start of its session; `--model` takes several, such as `fable,opus`; the value `role` gives it its role's again |
 | `worker watch WORKER [WORKER ...] [--watcher W]` | make a worker watch others: vahtovik tells it each time one of them ends a turn, needs a person, or fails for good; inside a worker, that worker watches |
 | `worker unwatch WORKER [WORKER ...] [--watcher W]` | end such watches |
 | `worker list [--role R] [--status S] [--tree] [--all]` | the workers: status, who spawned them, and what they do |
