@@ -134,8 +134,9 @@ class Role:
     skills: list[str]  # skills of knowledge/skills that its workers get, besides the shared ones
     credentials: list[str]  # more files of knowledge/credentials, over its skills' own
     body: str  # its working rules: how to process, what to report, where and with which skill
-    model: str | None = None
+    model: str | None = None  # the first of `models`
     effort: str | None = None
+    models: list[str] = field(default_factory=list)  # its workers' models, the first one that an account can take
 
     @property
     def role_md(self) -> Path:
@@ -376,6 +377,20 @@ def check_effort(value: object, where: str) -> str | None:
     return str(value)
 
 
+def parse_models(value: object, where: str) -> list[str]:
+    """A worker's models, the preferred one first: one name, names separated by commas, or a YAML list of names.
+    vahtovik does not check a model's name: a wrong one fails the session at its start."""
+    if value is None or value == "":
+        return []
+    parts = value if isinstance(value, list) else str(value).split(",")
+    if any(isinstance(part, (list, dict)) for part in parts):
+        raise ConfigError(f"{where}: give one model, or a list of models, such as [fable, opus]")
+    found = [str(part).strip() for part in parts]
+    if not all(found):
+        raise ConfigError(f"{where}: a model of the list is empty; give models such as fable, opus")
+    return list(dict.fromkeys(found))
+
+
 def _stage_overrides(raw: object, where: str) -> dict[str, dict]:
     raw = raw or {}
     if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
@@ -541,6 +556,7 @@ def _load_role(path: Path) -> Role:
         raise ConfigError(f"{where}: unknown front matter {', '.join(sorted(unknown))}")
     if "name" in meta and str(meta["name"]) != path.name:
         raise ConfigError(f"{where}: its front matter names it {meta['name']!r}; use the folder name")
+    models = parse_models(meta.get("model"), f"{where}: model")
     return Role(
         name=path.name,
         dir=path,
@@ -548,8 +564,9 @@ def _load_role(path: Path) -> Role:
         skills=_names(meta, "skills", where) or [],
         credentials=_names(meta, "credentials", where) or [],
         body=body.strip(),
-        model=str(meta["model"]) if meta.get("model") else None,
+        model=models[0] if models else None,
         effort=check_effort(meta.get("effort"), where),
+        models=models,
     )
 
 

@@ -54,6 +54,22 @@ def test_a_role_and_a_poller_set_the_model_and_effort_of_their_sessions(project)
     assert (watchdog.model, watchdog.effort) == ("sonnet", "medium")  # belongs to no role
 
 
+def test_a_role_names_one_model_or_a_list_of_models(project):
+    assert config_mod.load(project.root).role("r1").models == []  # vahtovik.yaml's model
+    project.role("r1", ROLE.replace("effort: xhigh", "model: opus"))
+    assert config_mod.load(project.root).role("r1").models == ["opus"]
+    project.role("r1", ROLE.replace("effort: xhigh", "model: [fable, opus]\neffort: medium"))
+    cfg = config_mod.load(project.root)
+    assert cfg.role("r1").models == ["fable", "opus"] and cfg.role("r1").model == "fable"
+    assert cfg.stage("worker", cfg.role("r1")).model == "fable"  # the first one, where one model is asked for
+    assert config_mod.parse_models("fable, opus,fable", "--model") == ["fable", "opus"]
+    for text, error in (("model: [fable, [opus]]", "give one model, or a list of models"),
+                        ("model: 'fable, , opus'", "a model of the list is empty")):
+        project.role("r1", ROLE.replace("effort: xhigh", text))
+        with pytest.raises(ConfigError, match=error):
+            config_mod.load(project.root)
+
+
 def test_a_workers_own_model_and_effort_win_over_its_roles(project):
     project.role("r1", ROLE.replace("effort: xhigh", "model: opus\neffort: medium"))
     cfg = config_mod.load(project.root)
