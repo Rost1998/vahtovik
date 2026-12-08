@@ -17,11 +17,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import context_file, knowledge, operations, workers
+from . import accounts, context_file, knowledge, operations, usage_limits, workers
 from .config import Config, ConfigError
 from .state import State
 from .util import human, plural, run_json_script
@@ -46,9 +46,14 @@ STYLE = """
 body{margin:0 auto;max-width:72rem;padding:.5rem 1rem 2rem;font:15px/1.4 system-ui,sans-serif;color:var(--fg);
 background:var(--bg)}
 a{color:inherit}
-header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line)}
+header{border-bottom:1px solid var(--line);padding-bottom:.4rem}
+.bar{display:flex;justify-content:space-between;align-items:baseline}
 header h1{font-size:1.2rem;margin:.5rem 0}
 header a{text-decoration:none}
+.limits{font-size:.8rem;color:var(--dim)}
+.limits .who{display:inline-block;min-width:4.5rem;color:var(--fg)}
+.limits b{font-weight:600}
+.accounts{margin-top:.45rem}
 .time,h2,summary,.muted{color:var(--dim)}
 .time{font-size:.85rem}
 h2{font-size:.8rem;font-weight:normal;margin:1.2rem 0 .4rem}
@@ -209,7 +214,7 @@ def page(cfg: Config, state: State, extensions: Extensions | None = None) -> str
         hours = operations.FINISHED_SHOWN // timedelta(hours=1)
         body += (f"<details><summary>finished more than {hours} hours ago ({len(old)})</summary>"
                  f"{_cards(state, old, None)}</details>")
-    return _document('<header><h1>vahtovik</h1>' + _time() + "</header>" + body)
+    return _document(_header(cfg, state, "vahtovik") + body)
 
 
 def _row_of(status: str) -> int:
@@ -272,7 +277,7 @@ def worker_page(cfg: Config, state: State, worker_id: str, extensions: Extension
     summary = context_file.section_text(workers.context_md(cfg, row), "Summary")
     if summary and summary != SUMMARY_PLACEHOLDER:
         body += f'<h2>summary, from its context.md</h2><div class="text">{escape(summary)}</div>'
-    return _document('<header><h1><a href="/">← all workers</a></h1>' + _time() + "</header>" + body)
+    return _document(_header(cfg, state, '<a href="/">← all workers</a>') + body)
 
 
 def _facts(cfg: Config, state: State, row) -> list[tuple[str, str]]:
@@ -353,8 +358,74 @@ def _cut(text: str) -> str:
     return text if len(text) <= TEXT_SHOWN else text[:TEXT_SHOWN - 3].rstrip() + "..."
 
 
-def _time() -> str:
-    return f'<span class="time">{datetime.now():%H:%M:%S}</span>'
+def _header(cfg: Config, state: State, title: str) -> str:
+    """The top of a page: its title (HTML), the time it was made, and the usage limits of the Claude accounts."""
+    return (f'<header><div class="bar"><h1>{title}</h1><span class="time">{datetime.now():%H:%M:%S}</span></div>'
+            f"{_limits(cfg, state)}</header>")
+
+
+# the usage limits of the Claude accounts
+
+def _limits(cfg: Config, state: State) -> str:
+    """The usage limits, from each account's last usage check. First what is left of each limit on the accounts
+    that can get work (accounts.in_use, with fresh numbers), without the reserve above `usage.switch_at`: their
+    sum, as a percent of what they could give. Then each account, with what it has used of each limit. Every
+    number is coloured by what is left. Empty without Claude accounts."""
+    if cfg.claude.auth != "subscription" or not accounts.names(cfg):
+        return ""
+    now, line, working = datetime.now(timezone.utc), cfg.usage.switch_at, set(accounts.in_use(cfg, state))
+    labels: dict[str, str] = {}  # each limit's label, in the order the accounts give them
+    left: dict[str, list[float]] = {}  # what is left of each limit below the line, on each account that counts
+    rows = []
+    for name in accounts.names(cfg):
+        parts = ["muted"] if accounts.muted(state, name) else []
+        numbers = _used(cfg, state, name, now)
+        if numbers is None:
+            parts.append("no usage numbers")
+        for meter, used in numbers or []:
+            labels.setdefault(meter.key, _label(meter))
+            parts.append(f'{escape(labels[meter.key])} '
+                         f'{_coloured(f"{round(used)}% used", 100 - used, usage_limits.resets(meter, now))}')
+            if name in working:
+                left.setdefault(meter.key, []).append(max(0.0, line - used))
+        rows.append(f'<div><span class="who">{escape(name)}</span>{" · ".join(parts)}</div>')
+    free = []
+    for key, label in labels.items():
+        if key in left:
+            percent = sum(left[key]) / (line * len(left[key])) * 100
+            free.append(f"{escape(label)} {_coloured(f'{round(percent)}%', percent)}")
+    about = f"what is left below {line}% on the accounts that can get work"
+    return (f'<div class="limits"><div><span class="who" title="{escape(about)}">free</span>'
+            f'{" · ".join(free) or "no usage numbers"}</div><div class="accounts">{"".join(rows)}</div></div>')
+
+
+def _used(cfg: Config, state: State, name: str, now: datetime) -> list[tuple[usage_limits.Meter, float]] | None:
+    """Each limit of the account and the percent it has used, at its last usage check; a limit that has reset
+    since then has used nothing. None without fresh numbers, which accounts.level does not count either."""
+    found = usage_limits.last(state, name)
+    if not found or not found[1] or now - found[0] > max(accounts.STALE, 3 * cfg.usage.every):
+        return None
+    numbers = []
+    for meter in found[1]:
+        reset = usage_limits.when(meter.resets_at)
+        numbers.append((meter, 0.0 if reset and reset <= now else min(100.0, max(0.0, meter.percent))))
+    return numbers
+
+
+def _label(meter: usage_limits.Meter) -> str:
+    """A limit's short name: "5-hour", "weekly", "weekly Fable"."""
+    if meter.key == "session":
+        return "5-hour"
+    if meter.key == "weekly_all":
+        return "weekly"
+    return meter.name.removeprefix("the ").removesuffix(" limit")
+
+
+def _coloured(text: str, left: float, title: str | None = None) -> str:
+    """The text in bold, coloured by the percent that is left: red at 0, amber, green at 100."""
+    hue = round(1.2 * min(100.0, max(0.0, left)))
+    tip = f' title="{escape(title)}"' if title else ""
+    return f'<b style="color:hsl({hue},75%,45%)"{tip}>{escape(text)}</b>'
 
 
 def _document(main: str) -> str:

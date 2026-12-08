@@ -1,4 +1,5 @@
 import json
+import shutil
 import sqlite3
 import sys
 import threading
@@ -8,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from vahtovik import cli, context_file, gui, workers
+from vahtovik import accounts, cli, context_file, gui, workers
 from vahtovik.config import ConfigError
 from vahtovik.state import State
 from vahtovik.util import utc_iso
@@ -230,3 +231,56 @@ def test_a_script_gets_the_worker(project):
     worker = json.loads(answer.card[0])
     assert worker["name"] == workers.name(row) and worker["role"] == "r1" and worker["status"] == "idle"
     assert worker["folder"] == str(workers.folder(cfg, row)) and worker["context_md"].endswith("context.md")
+
+
+def _usage(state, account: str, *meters: tuple, hours_ago: float = 0) -> None:
+    """An account's last usage check: meters as (key, name, percent, resets_at)."""
+    state.set_meta(f"usage_last:{account}", json.dumps({"at": _hours_ago(hours_ago), "meters": [
+        {"key": key, "name": name, "percent": percent, "resets_at": resets_at,
+         "model": key.split(":")[1] if ":" in key else None} for key, name, percent, resets_at in meters]}))
+
+
+FIVE_HOUR, WEEKLY, FABLE = ("session", "the 5-hour limit"), ("weekly_all", "the weekly limit for all models"), \
+    ("weekly_scoped:Fable", "the weekly Fable limit")
+
+
+def _limit_rows(page: str) -> dict[str, str]:
+    """The rows of the usage limits at the top of a page, by account, and `free`."""
+    block = page.split('<div class="limits">')[1].split("</header>")[0]
+    rows = {}
+    for row in block.split('<span class="who"')[1:]:
+        name = row.split(">", 1)[1].split("</span>")[0]
+        rows[name] = row.split("</span>", 1)[1].split("</div>")[0]
+    return rows
+
+
+def test_the_pages_show_what_is_left_of_the_usage_limits(project):
+    for name in ("work", "spare", "old"):
+        project.account(name)
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "lazy", "Lazy one", "person")
+    passed = _hours_ago(1)  # this limit has reset since the check: it has used nothing
+    _usage(state, "main", (*FIVE_HOUR, 90, None), (*WEEKLY, 57, None), (*FABLE, 20, None))
+    _usage(state, "work", (*FIVE_HOUR, 40, passed), (*WEEKLY, 20, None))
+    _usage(state, "spare", (*FIVE_HOUR, 25, None), (*WEEKLY, 10, None))
+    _usage(state, "old", (*FIVE_HOUR, 5, None), hours_ago=5)  # too old to count
+    accounts.set_muted(state, "spare", True)
+    for page in (_read(cfg, gui.page), _read(cfg, gui.worker_page, row["id"])):
+        rows = _limit_rows(page)
+        assert list(rows) == ["free", "main", "old", "spare", "work"]
+        # below the 97% line: 5-hour (7 + 97) / 194, weekly (40 + 77) / 194, Fable 77 / 97; spare is muted
+        assert rows["free"] == ('5-hour <b style="color:hsl(64,75%,45%)">54%</b> · '
+                                'weekly <b style="color:hsl(72,75%,45%)">60%</b> · '
+                                'weekly Fable <b style="color:hsl(95,75%,45%)">79%</b>')
+        assert rows["main"].startswith('5-hour <b style="color:hsl(12,75%,45%)" title="has no reset time">90% used</b>')
+        assert "weekly Fable <b" in rows["main"] and ">20% used</b>" in rows["main"]
+        assert '5-hour <b style="color:hsl(120,75%,45%)" title="reset ' in rows["work"] and ">0% used</b>" in rows["work"]
+        assert rows["spare"].startswith("muted · 5-hour") and ">25% used</b>" in rows["spare"]
+        assert rows["old"] == "no usage numbers"
+
+
+def test_the_usage_limits_without_numbers_or_accounts(project):
+    cfg, state, _claude = project.load()
+    assert _limit_rows(_read(cfg, gui.page)) == {"free": "no usage numbers", "main": "no usage numbers"}
+    shutil.rmtree(cfg.accounts_dir / "main")
+    assert '<div class="limits">' not in _read(cfg, gui.page)
