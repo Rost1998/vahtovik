@@ -16,8 +16,11 @@ CONFIG_FILE = "vahtovik.yaml"
 ROLE_FILE = "ROLE.md"
 POLLER_FILE = "poller.yaml"
 OWN_CREDENTIALS = "vahtovik"  # knowledge/credentials/vahtovik.env: the secrets of vahtovik's own process
-STAGES = ("monitor", "worker", "watchdog", "input")
-STAGE_DEFAULTS = {"input": {"model": "opus", "effort": "xhigh"}}  # over the claude model and effort, under its stages
+STAGES = ("monitor", "worker", "watchdog", "input", "digest")
+STAGE_DEFAULTS = {  # over the claude model and effort, under its stages
+    "input": {"model": "opus", "effort": "xhigh"},
+    "digest": {"model": "haiku", "effort": "low", "max_budget_usd": 0.10},  # the web page's short summaries
+}
 SCAN_MODES = ("ai", "script")  # who collects a source's items: an AI session, or the source skill's scan script
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what `claude --effort` takes
 AUTH_MODES = ("subscription", "api-key")

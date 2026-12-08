@@ -3,6 +3,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -53,7 +54,7 @@ def _read(cfg, build, *args):
 
 def _sections(page: str) -> dict[str, str]:
     """The main page's rows, by their label, and the drop-down list as "old"."""
-    main, _, old = page.partition("<details>")
+    main, _, old = page.partition('<details id="finished">')
     rows = {}
     for part in main.split("<h2>")[1:]:
         label, _, cards = part.partition("</h2>")
@@ -112,11 +113,184 @@ def test_the_worker_page_shows_all_about_the_worker(project):
     assert page.index("Second item") < page.index("First item")  # the newest artifact first
     assert '<a href="https://example.com/a1">First item</a>' in page
     assert "javascript:" not in page.split("<script>")[0]  # a link only to a web address
-    assert '<div class="text">The line is at 0.13.4.</div>' in page
+    assert '<h2>summary, from its context.md</h2><div class="md"><p>The line is at 0.13.4.</p></div>' in page
     busy_page = _read(cfg, gui.worker_page, busy["id"])
     assert f'<dt>Children</dt><dd><a href="/worker/{asks["id"]}">' in busy_page
     assert "summary, from its context.md" not in busy_page  # it still says "Not processed yet"
     assert _read(cfg, gui.worker_page, "zzzzzz") is None
+
+
+LONG = ("### State\n\n" + "- **Merged** `api!12`, see https://example.com/mr/12, then waited for the review.\n" * 6
+        + "Now it waits for the release of 0.14.0.\n")
+
+
+def _long_summary(cfg, state, text: str = LONG) -> dict:
+    asks = _workers(cfg, state)["asks"]
+    context_file.replace_section(workers.context_md(cfg, asks), "Summary", text)
+    return asks
+
+
+def test_a_long_summary_gets_a_short_one_written_in_the_background(project):
+    cfg, state, _claude = project.load()
+    asks = _long_summary(cfg, state)
+    project.queue({"mode": "print", "result": " Waits for the release of\n0.14.0. ", "cost": 0.002})
+    digests = gui.Digests(cfg)
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)
+    assert '<h2>summary</h2><p class="muted note">writing a short summary...</p>' in page
+    assert ('<details id="summary"><summary>the whole summary, from its context.md (9 lines, 1K characters)'
+            '</summary><div class="md"><h3>State</h3><ul><li><b>Merged</b> <code>api!12</code>, see '
+            '<a href="https://example.com/mr/12">https://example.com/mr/12</a>, then waited') in page
+    digests.wait()
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)
+    assert '<h2>summary</h2><p class="digest">Waits for the release of 0.14.0.</p><details id="summary">' in page
+    [call] = project.calls()
+    args = call["args"]
+    assert args[args.index("--model") + 1] == "haiku" and args[args.index("--effort") + 1] == "low"
+    assert args[args.index("--tools") + 1] == "" and {"--strict-mcp-config", "--disable-slash-commands"} <= set(args)
+    assert args[args.index("--permission-mode") + 1] == "dontAsk"
+    assert "Answer with 1 to 3 plain sentences" in args[args.index("--system-prompt") + 1]
+    assert "--append-system-prompt" not in args and "--add-dir" not in args
+    assert "Title: Asks one" in call["prompt"] and "<context-summary>\n### State" in call["prompt"]
+    assert call["env"]["VAHTOVIK_ACCOUNT"] == "main"
+    assert call["cwd"] == str(cfg.data_dir / "gui")
+    row = state.row("SELECT scope, target, cost_usd, ok FROM sessions WHERE stage = 'digest'")
+    assert tuple(row) == ("r1", workers.name(asks), 0.002, 1)
+    again = gui.Digests(cfg)  # as after the page was started again: the digest is kept in a file
+    assert '<p class="digest">Waits for the release of 0.14.0.</p>' in _read(cfg, gui.worker_page, asks["id"],
+                                                                              None, again)
+    again.wait()
+    assert len(project.calls()) == 1
+    assert json.loads((cfg.data_dir / "gui" / "digests" / f"{asks['id']}.json").read_text())["text"] == \
+        "Waits for the release of 0.14.0."
+
+
+def test_a_short_summary_gets_no_short_one(project):
+    cfg, state, _claude = project.load()
+    asks = _long_summary(cfg, state, "The line is at **0.13.4**.\n")
+    digests = gui.Digests(cfg)
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)
+    digests.wait()
+    assert '<h2>summary, from its context.md</h2><div class="md"><p>The line is at <b>0.13.4</b>.</p></div>' in page
+    assert "<details" not in page and project.calls() == []
+
+
+def test_a_changed_summary_gets_a_new_short_one(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    asks = _long_summary(cfg, state)
+    project.queue({"mode": "print", "result": "Waits for the release."})
+    digests = gui.Digests(cfg)
+    _read(cfg, gui.worker_page, asks["id"], None, digests)
+    digests.wait()
+    context_file.replace_section(workers.context_md(cfg, asks), "Summary", LONG + "Released.\n")
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)  # too soon after the last one: no new session
+    assert ('<p class="digest">Waits for the release.</p>'
+            '<p class="muted note">of an earlier summary, a new one comes soon</p>') in page
+    monkeypatch.setattr(gui, "DIGEST_AGAIN", timedelta(0))
+    project.queue({"mode": "print", "result": "Done: released."})
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)
+    assert ('<p class="digest">Waits for the release.</p>'
+            '<p class="muted note">of an earlier summary; writing a new short summary...</p>') in page
+    digests.wait()
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)
+    assert '<p class="digest">Done: released.</p><details' in page and len(project.calls()) == 2
+
+
+def test_a_short_summary_that_failed_is_tried_again_later(project):
+    cfg, state, _claude = project.load()
+    asks = _long_summary(cfg, state)
+    project.queue({"mode": "print", "is_error": True, "result": "API Error: 500 Internal server error"})
+    digests = gui.Digests(cfg)
+    _read(cfg, gui.worker_page, asks["id"], None, digests)
+    digests.wait()
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)
+    digests.wait()
+    assert '<p class="muted note">no short summary: API Error: 500 Internal server error</p>' in page
+    assert len(project.calls()) == 1  # not again before gui.DIGEST_RETRY
+    assert state.row("SELECT ok FROM sessions WHERE stage = 'digest'")["ok"] == 0
+    digests.failed[asks["id"]] = (0, "older")  # its time to try again has come
+    project.queue({"mode": "print", "result": "Waits for the release."})
+    _read(cfg, gui.worker_page, asks["id"], None, digests)
+    digests.wait()
+    assert '<p class="digest">Waits for the release.</p>' in _read(cfg, gui.worker_page, asks["id"], None, digests)
+
+
+def test_a_short_summary_waits_for_a_claude_account(project):
+    cfg, state, _claude = project.load()
+    asks = _long_summary(cfg, state)
+    accounts.set_muted(state, "main", True)
+    digests = gui.Digests(cfg)
+    _read(cfg, gui.worker_page, asks["id"], None, digests)
+    digests.wait()
+    page = _read(cfg, gui.worker_page, asks["id"], None, digests)
+    assert '<p class="muted note">no short summary: waits for a Claude account: every Claude account is muted' in page
+    assert project.calls() == []
+
+
+def test_markdown_of_a_summary():
+    html = gui._markdown(
+        "### State\n\nThe **fix** is in `api!12` and [its MR](https://example.com/mr/12),\n"
+        "<script>alert(1)</script> [bad](javascript:alert(1)) https://example.com/x.\n"
+        "- one\n  - two\n    more of two\n1. three\n\n| a | b |\n|---|:--:|\n| 1 | **2** |\n```\n<b>raw</b>\n```\nEnd")
+    assert html == (
+        "<h3>State</h3><p>The <b>fix</b> is in <code>api!12</code> and "
+        '<a href="https://example.com/mr/12">its MR</a>,<br>&lt;script&gt;alert(1)&lt;/script&gt; '
+        '[bad](javascript:alert(1)) <a href="https://example.com/x">https://example.com/x</a>.</p>'
+        '<ul><li>one</li><li class="sub">two more of two</li><li>three</li></ul>'
+        "<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td><b>2</b></td></tr></table>"
+        "<pre>&lt;b&gt;raw&lt;/b&gt;</pre><p>End</p>")
+
+
+def test_markdown_takes_only_a_line_of_backticks_for_a_code_block():
+    assert gui._markdown("```make test``` passes, and ``a`b`` too.\n\n### Next\n- tag it") == (
+        "<p><code>make test</code> passes, and <code>a`b</code> too.</p><h3>Next</h3><ul><li>tag it</li></ul>")
+    assert gui._markdown("``` python\nx = 1\n```\nEnd") == "<pre>x = 1</pre><p>End</p>"
+
+
+def test_ctrl_c_drops_the_short_summaries_that_wait(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    rows = [workers.create(cfg, state, "r1", f"w{i}", f"Worker {i}", "person") for i in range(5)]
+    for row in rows:
+        context_file.replace_section(workers.context_md(cfg, row), "Summary", LONG)
+    gate, started, made = threading.Event(), [], {}
+
+    def slow(cfg, facts, summary):
+        started.append(facts["id"])
+        gate.wait(10)
+        return "Short.", None, gui.DIGEST_RETRY
+
+    class Server:  # a person opens four pages, and presses Ctrl-C while two of them are being summarized
+        def serve_forever(self):
+            for row in rows[:4]:
+                _read(cfg, gui.worker_page, row["id"], None, made["digests"])
+            deadline = time.monotonic() + 5
+            while len(started) < gui.DIGESTS_AT_ONCE and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    def make_server(cfg, host, port, extensions=None, digests=None):
+        made["digests"] = digests
+        return Server()
+
+    monkeypatch.setattr(gui, "make_digest", slow)
+    monkeypatch.setattr(gui, "make_server", make_server)
+    gui.serve(cfg, "127.0.0.1", 0)
+    _read(cfg, gui.worker_page, rows[4]["id"], None, made["digests"])  # a request that comes after it
+    gate.set()
+    made["digests"].pool.shutdown(wait=True)
+    assert set(started) == {rows[0]["id"], rows[1]["id"]}  # the two others waited for their turn: they never started
+
+
+def test_the_digest_stage_settings(project):
+    cfg, _state, _claude = project.load()
+    assert (cfg.stage("digest").model, cfg.stage("digest").effort, cfg.stage("digest").max_budget_usd) == \
+        ("haiku", "low", 0.10)
+    project.config(lambda c: c.setdefault("claude", {}).setdefault("stages", {}).update(
+        {"digest": {"model": "sonnet", "effort": "medium"}}))
+    cfg, _state, _claude = project.load()
+    assert (cfg.stage("digest").model, cfg.stage("digest").effort) == ("sonnet", "medium")
 
 
 def test_the_page_only_reads_the_database(project):
