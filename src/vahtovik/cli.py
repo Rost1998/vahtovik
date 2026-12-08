@@ -14,8 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config as config_mod
-from . import (account_moves, account_setup, accounts, channel_guard, costs, delivery, journal, knowledge, memory,
-               operations, timer, usage_limits, watchdog, windows, worker_status, workers)
+from . import (account_moves, account_setup, accounts, channel_guard, costs, delivery, gui, journal, knowledge,
+               memory, operations, timer, usage_limits, watchdog, windows, worker_status, workers)
 from .claude_session import Claude
 from .config import EFFORTS, Config, ConfigError
 from .stages import channel_input, monitor, worker_turn
@@ -362,6 +362,13 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_gui(args) -> int:
+    cfg, state = _load()  # makes the database or brings it up to date; the page then only reads it
+    state.close()
+    gui.serve(cfg, args.host, args.port)
+    return 0
+
+
 PERIODS = {"24 hours": timedelta(days=1), "30 days": timedelta(days=30)}
 
 
@@ -393,22 +400,19 @@ def _short_status(row) -> str:
     return status
 
 
-FINISHED_SHOWN = timedelta(days=1)  # status shows a finished worker this long, and longer only with --all
-
-
 def _shown(state: State, role: str, everything: bool) -> tuple[list, int]:
     """The role's workers that status shows, and how many it hides: the ones that finished more than
-    FINISHED_SHOWN ago, unless `everything`. Totals count the hidden ones too."""
-    rows, since = state.workers([role]), _since(FINISHED_SHOWN)
-    shown = [r for r in rows if everything or r["status"] != "finished"
-             or (r["status_at"] or r["updated_at"]) >= since]
+    operations.FINISHED_SHOWN ago, unless `everything`. Totals count the hidden ones too."""
+    rows = state.workers([role])
+    shown = [r for r in rows if everything or not operations.finished_long_ago(r)]
     return shown, len(rows) - len(shown)
 
 
 def _hidden_note(hidden: int) -> list[str]:
     if not hidden:
         return []
-    return [f"{plural(hidden, 'worker')} that finished more than {FINISHED_SHOWN // timedelta(hours=1)} hours ago "
+    hours = operations.FINISHED_SHOWN // timedelta(hours=1)
+    return [f"{plural(hidden, 'worker')} that finished more than {hours} hours ago "
             f"{'is' if hidden == 1 else 'are'} hidden; --all shows {'it' if hidden == 1 else 'them'}"]
 
 
@@ -1015,6 +1019,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="all details as text: sources, workers, status reasons")
     p.add_argument("--all", action="store_true", help="workers that finished more than 24 hours ago too")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("gui", help="serve a web page of the workers: their headlines and their status")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="the address to listen on (default 127.0.0.1: only this machine; 0.0.0.0 opens the page to "
+                        "the network, without a password)")
+    p.add_argument("--port", type=int, default=8765, help="the port (default 8765)")
+    p.set_defaults(func=cmd_gui)
 
     p = sub.add_parser("log", help="show the journal of what vahtovik did")
     p.add_argument("text", nargs="?", default="",

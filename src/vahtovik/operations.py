@@ -11,7 +11,7 @@ import logging
 import os
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import jsonschema
 
@@ -178,6 +178,16 @@ def status_text(row, limit: int | None = None) -> str:
     if row["archived_at"]:
         text = f"archived {_ago(row['archived_at'])}: {row['archive_reason']}"
     return text
+
+
+FINISHED_SHOWN = timedelta(days=1)  # status and the web page show a finished worker this long among the others
+
+
+def finished_long_ago(row) -> bool:
+    """Whether a worker finished more than FINISHED_SHOWN ago: `vahtovik status` leaves it out, unless --all, and
+    the web page puts it in its drop-down list."""
+    since = utc_iso(datetime.now(timezone.utc) - FINISHED_SHOWN)
+    return row["status"] == "finished" and (row["status_at"] or row["updated_at"]) < since
 
 
 def doing(state: State, row) -> str:

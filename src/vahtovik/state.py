@@ -89,6 +89,15 @@ class State:
             self._add_column("windows", column)
         self.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', ?)", SCHEMA_VERSION)
 
+    @classmethod
+    def reader(cls, path: Path) -> State:
+        """The database, only for reading, as it is: the web page reads it while runs and sessions write it. Open
+        it once with State() first, which makes it and brings it up to date."""
+        self = cls.__new__(cls)
+        self.db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        return self
+
     def close(self) -> None:
         self.db.close()
 
