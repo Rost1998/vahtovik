@@ -3,6 +3,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -237,6 +238,49 @@ def test_markdown_of_a_summary():
         '<ul><li>one</li><li class="sub">two more of two</li><li>three</li></ul>'
         "<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td><b>2</b></td></tr></table>"
         "<pre>&lt;b&gt;raw&lt;/b&gt;</pre><p>End</p>")
+
+
+def test_markdown_takes_only_a_line_of_backticks_for_a_code_block():
+    assert gui._markdown("```make test``` passes, and ``a`b`` too.\n\n### Next\n- tag it") == (
+        "<p><code>make test</code> passes, and <code>a`b</code> too.</p><h3>Next</h3><ul><li>tag it</li></ul>")
+    assert gui._markdown("``` python\nx = 1\n```\nEnd") == "<pre>x = 1</pre><p>End</p>"
+
+
+def test_ctrl_c_drops_the_short_summaries_that_wait(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    rows = [workers.create(cfg, state, "r1", f"w{i}", f"Worker {i}", "person") for i in range(5)]
+    for row in rows:
+        context_file.replace_section(workers.context_md(cfg, row), "Summary", LONG)
+    gate, started, made = threading.Event(), [], {}
+
+    def slow(cfg, facts, summary):
+        started.append(facts["id"])
+        gate.wait(10)
+        return "Short.", None, gui.DIGEST_RETRY
+
+    class Server:  # a person opens four pages, and presses Ctrl-C while two of them are being summarized
+        def serve_forever(self):
+            for row in rows[:4]:
+                _read(cfg, gui.worker_page, row["id"], None, made["digests"])
+            deadline = time.monotonic() + 5
+            while len(started) < gui.DIGESTS_AT_ONCE and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    def make_server(cfg, host, port, extensions=None, digests=None):
+        made["digests"] = digests
+        return Server()
+
+    monkeypatch.setattr(gui, "make_digest", slow)
+    monkeypatch.setattr(gui, "make_server", make_server)
+    gui.serve(cfg, "127.0.0.1", 0)
+    _read(cfg, gui.worker_page, rows[4]["id"], None, made["digests"])  # a request that comes after it
+    gate.set()
+    made["digests"].pool.shutdown(wait=True)
+    assert set(started) == {rows[0]["id"], rows[1]["id"]}  # the two others waited for their turn: they never started
 
 
 def test_the_digest_stage_settings(project):

@@ -266,6 +266,14 @@ class Digests:
         self.failed: dict[str, tuple[float, str]] = {}  # worker id -> (time.monotonic() to try again after, why)
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=DIGESTS_AT_ONCE, thread_name_prefix="gui-digest")
+        self.closed = False
+
+    def close(self) -> None:
+        """The page stops: start no more sessions, and drop the ones that wait for their turn, which would still
+        run, and cost, after Ctrl-C. The ones that run end by themselves: Ctrl-C reaches their `claude` too."""
+        with self.lock:
+            self.closed = True
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
     def view(self, row, summary: str) -> DigestView | None:
         """The digest of a worker's Summary, or None for a Summary short enough to read as it is."""
@@ -277,7 +285,8 @@ class Digests:
             if digest is not None and digest.of == of:
                 return DigestView(digest.text, None)
             failure = self.failed.get(worker)
-            start = (worker not in self.running and not (failure and time.monotonic() < failure[0])
+            start = (not self.closed and worker not in self.running
+                     and not (failure and time.monotonic() < failure[0])
                      and not (digest and time.time() - digest.at < DIGEST_AGAIN.total_seconds()))
             if start:
                 self.running.add(worker)
@@ -368,7 +377,9 @@ def make_digest(cfg: Config, facts: dict, summary: str) -> tuple[str | None, str
 
 # Markdown, as workers write it in their Summaries
 
-INLINE = re.compile(r"`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>()\[\]`]+)")
+INLINE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)"  # code between runs of as many backticks
+                    r"|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>()\[\]`]+)")
+FENCE = re.compile(r"`{3,}\s*[\w+#.-]*")  # a line that opens or closes a code block: ``` or ```python
 BULLET = re.compile(r"(\s*)(?:[-*+]|\d+[.)])\s+(.*)")
 TABLE_RULE = re.compile(r"\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?")
 
@@ -378,7 +389,7 @@ def _inline(text: str) -> str:
     parts, at = [], 0
     for match in INLINE.finditer(text):
         parts.append(escape(text[at:match.start()]))
-        code, bold, label, url, bare = match.groups()
+        _ticks, code, bold, label, url, bare = match.groups()
         if code is not None:
             parts.append(f"<code>{escape(code)}</code>")
         elif bold is not None:
@@ -417,13 +428,13 @@ def _markdown(text: str) -> str:
     for line in text.splitlines():
         stripped = line.strip()
         if kind == "pre":
-            if stripped.startswith("```"):
+            if FENCE.fullmatch(stripped):
                 close()
             else:
                 block.append(line)
             continue
         bullet = BULLET.fullmatch(line)
-        if stripped.startswith("```"):
+        if FENCE.fullmatch(stripped):
             close()
             kind = "pre"
         elif not stripped:
@@ -717,7 +728,8 @@ def _document(main: str) -> str:
 
 def serve(cfg: Config, host: str, port: int) -> None:
     """Serve the page at http://host:port/ until Ctrl-C. The database must exist: open it with State() first."""
-    server = make_server(cfg, host, port)
+    digests = Digests(cfg)
+    server = make_server(cfg, host, port, digests=digests)
     print(f"The workers page is at http://{host}:{port}/ · Ctrl-C stops it", flush=True)
     try:
         server.serve_forever()
@@ -725,6 +737,7 @@ def serve(cfg: Config, host: str, port: int) -> None:
         pass
     finally:
         server.server_close()
+        digests.close()
 
 
 def make_server(cfg: Config, host: str, port: int, extensions: Extensions | None = None,
