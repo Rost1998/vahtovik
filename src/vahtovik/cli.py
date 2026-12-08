@@ -525,11 +525,13 @@ def _limits(settings) -> str:
 
 
 def _cost_summary(state: State, periods: dict[str, timedelta | None]) -> list[str]:
-    """A table of what worker, monitoring, input and watchdog sessions cost in each period; None is all time."""
+    """A table of what worker, monitoring, input and watchdog sessions, and the web page's short summaries, cost in
+    each period; None is all time."""
     since = [_since(period) if period else None for period in periods.values()]
     kinds = {"workers": [state.worker_costs(s) for s in since]}
     stages = [state.stage_costs(s) for s in since]
-    kinds |= {stage: [{stage: c.get(stage, 0)} for c in stages] for stage in ("monitor", "input", "watchdog")}
+    kinds |= {stage: [{stage: c.get(stage, 0)} for c in stages] for stage in ("monitor", "input", "watchdog", "digest")
+              if stage != "digest" or any(c.get(stage) for c in stages)}  # only where the web page made summaries
     rows = [[kind, *map(_money, costs)] for kind, costs in kinds.items()]
     footer = ["all", *(_money(own | stage) for own, stage in zip(kinds["workers"], stages))]
     return _table(["sessions", *periods], rows, footer, right=tuple(range(1, len(periods) + 1)))

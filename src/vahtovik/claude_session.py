@@ -50,6 +50,9 @@ class SessionSpec:
     add_dirs: list[Path] = field(default_factory=list)  # for --add-dir: a folder whose .claude/skills Claude Code loads
     account: str | None = None  # the Claude account it runs on (accounts.pick); None with auth: api-key
     worker: str | None = None  # the id of the worker whose session this is
+    # A text-only session: no tools, MCP servers or skills, and system_prompt replaces Claude Code's own, so the
+    # input is little more than the prompt (the web page's short summaries).
+    plain: bool = False
 
     @property
     def label(self) -> str:
@@ -68,6 +71,7 @@ class SessionResult:
     session_missing: bool = False
     schema_error: bool = False
     api_error_status: int | None = None  # the HTTP status of the request that failed the session, if one did
+    text: str | None = None  # the answer as text: what a session without a schema gives
 
 
 class Claude:
@@ -151,6 +155,8 @@ class Claude:
         args = ["--model", spec.settings.model, "--settings", self.settings_json(spec)]
         if spec.guard:  # only the guard's tools, no MCP servers, and Claude Code denies what nothing allowed
             args += ["--permission-mode", "dontAsk", "--tools", ",".join(channel_guard.TOOLS), "--strict-mcp-config"]
+        elif spec.plain:  # no tools at all, so nothing to permit
+            args += ["--permission-mode", "dontAsk", "--tools", "", "--strict-mcp-config", "--disable-slash-commands"]
         else:
             args += ["--permission-mode", "bypassPermissions"]
         if spec.settings.effort:
@@ -166,7 +172,7 @@ class Claude:
             args += ["--resume", spec.session_id]
         else:
             if spec.system_prompt:
-                args += ["--append-system-prompt", spec.system_prompt]
+                args += ["--system-prompt" if spec.plain else "--append-system-prompt", spec.system_prompt]
             if spec.mode == "new":
                 args += ["--session-id", spec.session_id]
                 if spec.name:
@@ -336,4 +342,5 @@ class Claude:
                 jsonschema.validate(output, spec.schema)
             except jsonschema.ValidationError as exc:
                 return SessionResult(ok=False, error=exc.message, schema_error=True, output=output, **base)
-        return SessionResult(ok=True, output=output, **base)
+        text = data.get("result")
+        return SessionResult(ok=True, output=output, text=text if isinstance(text, str) else None, **base)

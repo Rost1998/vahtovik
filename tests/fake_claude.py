@@ -45,7 +45,7 @@ from pathlib import Path
 
 VALUE_OPTIONS = {"--model", "--permission-mode", "--settings", "--effort", "--resume", "--session-id", "--name",
                  "--append-system-prompt", "--add-dir", "--output-format", "--json-schema", "--max-budget-usd",
-                 "--tools", "--input-format"}
+                 "--tools", "--input-format", "--system-prompt"}
 
 
 def main() -> int:
