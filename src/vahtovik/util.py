@@ -153,11 +153,13 @@ class StateBackup:
         shutil.rmtree(self.partial)
 
 
-def run_json_script(path: Path, env: dict[str, str], cwd: Path, timeout: int) -> tuple[dict | None, str | None]:
-    """Run a skill's script that prints one JSON object with an `error` field.
+def run_json_script(path: Path, env: dict[str, str], cwd: Path, timeout: int,
+                    stdin: str | None = None) -> tuple[dict | None, str | None]:
+    """Run a skill's script that prints one JSON object with an `error` field; `stdin` is its input, if any.
     Returns (the object, None), or (None, what went wrong)."""
     try:
-        proc = subprocess.run([str(path)], capture_output=True, text=True, cwd=cwd, env=env, timeout=timeout)
+        proc = subprocess.run([str(path)], input=stdin, capture_output=True, text=True, cwd=cwd, env=env,
+                              timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"{path.name} timed out after {timeout} s"
     except OSError as exc:

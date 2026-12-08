@@ -3,7 +3,7 @@
 Everything that vahtovik's workers and monitoring sessions may know. A skill is a folder with a `SKILL.md` file (front matter with `name` and `description`, then instructions for the agent) and optional docs and scripts. Adding a skill needs no Python changes.
 
 - `shared/<skill>/`: every worker and every monitoring session has these. `shared/workers/` holds the rules of every worker; vahtovik also puts it in their system prompt.
-- `skills/<skill>/`: specialized skills. A role's `skills:`, `vahtovik worker spawn --skill`, a poller source's `skill:`, and a channel's `skill:` in `vahtovik.yaml` name them.
+- `skills/<skill>/`: specialized skills. A role's `skills:`, `vahtovik worker spawn --skill`, a poller source's `skill:`, a channel's `skill:` in `vahtovik.yaml`, and `gui.skills` in `vahtovik.yaml` (the web page's extensions) name them.
 - `credentials/<name>.env`: secrets, as `KEY=value` lines, never in git (`example.env` shows the format). `vahtovik.env` holds vahtovik's own, such as `ANTHROPIC_API_KEY`.
 
 vahtovik links each session's skills into its folder, `.claude/skills/<skill>`, where Claude Code finds them, and lists their names, descriptions and paths in the session's `CLAUDE.md` or prompt. vahtovik's own skills, which no worker gets, are in `skills/` in the project root: the vahtovik agent's and the watchdog's.
@@ -75,3 +75,20 @@ skills/<name>/receive        optional executable, for vahtovik's channels with `
 - it prints `{"messages": [{"id": "...", "text": "...", "from": "...", "time": "..."}], "error": null}`: only messages it has not printed before for this state folder, and only messages from people, never the ones vahtovik sent; `id` must be what `send` needs in `VAHTOVIK_REPLY_TO`; `from` must be a stable id of the sender that nobody else can take, such as a username, never a display name: a channel's `senders` in `vahtovik.yaml` matches it;
 - exit code 0 and `error` null mean success. Anything else fails the read, and vahtovik puts the state folder back;
 - it runs in the vahtovik project folder with a 60-second timeout.
+
+## Web page extensions
+
+```
+skills/<name>/SKILL.md       what the extension shows
+skills/<name>/gui            executable: the web page of `vahtovik gui` runs it; only vahtovik runs it
+```
+
+`vahtovik.yaml` names the extensions in `gui.skills`. The web page runs each one's `gui` for each worker on its main page, outside the drop-down list, and for the worker whose page is open. It shows the script's last answer at once, and runs the script again in the background once that answer is older than `gui.every` (1 minute by default). So the page never waits for a script, and a new answer shows at the page's next reload.
+
+`gui` contract:
+- the worker as JSON on stdin: `id`, `name`, `role`, `key`, `title`, `status`, `status_reason`, `doing` (what it does), `spawned_by`, `parent`, `scheduled_at`, `folder` and `context_md` (paths). A script may read the worker's files, such as one that its role's rules tell its workers to keep;
+- the skill's credentials as environment variables;
+- it prints `{"card": ["..."], "rows": [{"label": "...", "text": "...", "url": "https://..."}], "error": null}`. `card` holds lines for the worker's card, under what it does: a card shows at most 2 lines from all extensions. `rows` holds rows for the worker's page; `url` is optional. Any key may be left out, so `{}` adds nothing. The script decides which workers it has something for, by their role for example;
+- plain text only: the page escapes all text, and makes a link only of an `http` or `https` address;
+- exit code 0 and `error` null mean success. Anything else adds nothing, and the worker's page shows the error in a row named after the skill;
+- it runs in the vahtovik project folder with a 10-second timeout.

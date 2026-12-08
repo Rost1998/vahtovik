@@ -61,7 +61,7 @@ def spawn(cfg: Config, state: State, ref: str, skills: list[str] = (), title: st
 
 # a worker's own model and effort
 
-def _settings_text(cfg: Config, state: State, row) -> str:
+def settings_text(cfg: Config, state: State, row) -> str:
     """The model and effort of the worker's session, and which of them are its own. For a worker with several
     models: all of them, and the one that a session would start with now."""
     settings, models = workers.settings_of(cfg, state, row), workers.models_of(cfg, row)
@@ -90,7 +90,7 @@ def set_settings(cfg: Config, state: State, ref: str, model: str | None = None, 
         new["effort"] = None if effort.strip() == ROLE_SETTING else check_effort(effort.strip(), "--effort")
     state.set_worker_settings(row["id"], new["model"], new["effort"])
     row = state.worker(row["id"])
-    text = _settings_text(cfg, state, row)
+    text = settings_text(cfg, state, row)
     who = workers.describe_spawner(state, workers.spawned_by_env(env)[0])
     log.info("%s: Model and effort set by %s: %s", workers.label(row), who, text)
     return [f"{workers.name(row)}: {text}",
@@ -251,7 +251,7 @@ def show(cfg: Config, state: State, ref: str) -> list[str]:
     if row["scheduled_at"]:
         lines.append(f"  scheduled turn: {_ago(row['scheduled_at'])}: {row['scheduled_reason']}")
     try:
-        lines.append(f"  {_settings_text(cfg, state, row)}")
+        lines.append(f"  {settings_text(cfg, state, row)}")
     except ConfigError:  # its role is not in the config any more
         pass
     lines.append(f"  what it does: {doing(state, row)}")

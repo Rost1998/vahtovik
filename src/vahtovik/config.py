@@ -77,6 +77,12 @@ class UsageSettings:
 
 
 @dataclass
+class GuiSettings:
+    skills: list[str] = field(default_factory=list)  # the web page's extensions: skills with a `gui` script
+    every: timedelta = timedelta(minutes=1)  # how long a script's answer is shown before the script runs again
+
+
+@dataclass
 class InputSettings:
     interval: timedelta = timedelta(minutes=1)  # how often vahtovik reads the channel
     commands: list[str] | None = None  # set: a limited channel, whose agent may run only these vahtovik commands
@@ -184,6 +190,7 @@ class Config:
     tmux: TmuxSettings = field(default_factory=TmuxSettings)
     watchdog: WatchdogSettings = field(default_factory=WatchdogSettings)
     usage: UsageSettings = field(default_factory=UsageSettings)
+    gui: GuiSettings = field(default_factory=GuiSettings)
     notices: list[str] | None = None  # where notices and usage warnings go; None: every full input channel
     scope: list[str] | None = None  # set: the command runs for a limited channel that sees only these roles
 
@@ -474,6 +481,22 @@ def _load_usage(raw: object) -> UsageSettings:
     return settings
 
 
+def _load_gui(raw: object) -> GuiSettings:
+    if not isinstance(raw or {}, dict):
+        raise ConfigError("gui must be a mapping")
+    raw = raw or {}
+    unknown = set(raw) - {"skills", "every"}
+    if unknown:
+        raise ConfigError(f"gui: unknown setting {', '.join(sorted(map(str, unknown)))}; settings: skills, every")
+    settings = GuiSettings(skills=_names(raw, "skills", "gui") or [])
+    if "every" in raw:
+        try:
+            settings.every = parse_interval(raw["every"])
+        except ConfigError as exc:
+            raise ConfigError(f"gui.every: {exc}") from None
+    return settings
+
+
 def _names(raw: dict, key: str, where: str) -> list[str] | None:
     if raw.get(key) is None:
         return None
@@ -662,6 +685,7 @@ def load(root: Path | None = None) -> Config:
         tmux=_load_tmux(raw.get("tmux")),
         watchdog=_load_watchdog(raw.get("watchdog")),
         usage=_load_usage(raw.get("usage")),
+        gui=_load_gui(raw.get("gui")),
         notices=notices,
         scope=scope,
     )

@@ -417,18 +417,29 @@ The second column says who wrote the line: a timer run, an `interactive` session
 
 `vahtovik gui` serves a web page of the workers, at `http://127.0.0.1:8765`, until you stop it with Ctrl-C. Run it in tmux to keep it going.
 
-- The workers are grouped by role, under each role's description. Each worker shows its title as the headline, its status with the reason, its open questions and its next scheduled turn, its name, and who spawned it.
-- In each role, the workers that need a person come first: `waiting`, `maintenance`, `failed`. Then the rest, the most recently changed first.
+- Each worker is a card: its title, a line, what it does (the summary of its last turn, or the task it was spawned with), its role in brackets, and its status. A scheduled worker's card shows when its next turn comes instead.
+- The cards sit side by side, in rows by status: `running` and `background` first, then `scheduled`, then `waiting`, `maintenance`, `failed` and `idle` (the first three, which need you, first), then `finished`. Inside a row, the most recently changed first; scheduled ones by their next turn.
 - The workers that finished more than 24 hours ago are in a drop-down list at the bottom. Archived workers are left out, as in `vahtovik status`.
-- The page loads itself again every 5 seconds, and its time at the top says when it last did. When it could not, a red note says so next to the time.
+- A click on a card opens the worker's page, `/worker/<id>`: what `vahtovik worker show` says, with links to its parent, children and watches, then its artifacts, the newest first, and the Summary of its `context.md`.
+- The pages load themselves again every 5 seconds, and the time at the top says when they last did. When they could not, a red note says so next to the time.
 
 The page only shows; change things with the vahtovik agent or the commands. It is built on Python's standard library alone: each request reads the database once, only for reading, and builds a small page with its styles in it. It loads in a few milliseconds, and it shows no costs, which `vahtovik status` counts from Claude Code's session files.
+
+To add your own information to the cards and the worker pages, add a skill with a `gui` script and name it in `vahtovik.yaml`:
+
+```yaml
+gui:
+  skills: [github-prs]   # each has an executable `gui` script
+  every: 1m              # how long a script's answer is shown before the script runs again (default 1m)
+```
+
+The script gets a worker as JSON on stdin, and prints lines for its card and rows for its page, such as `{"card": ["PR #412 · checks pass"], "rows": [{"label": "PR", "text": "#412", "url": "https://..."}]}`. It runs with its skill's credentials, and may read the worker's files. The page never waits for it: it shows the script's last answer, and runs the script again in the background. See `knowledge/README.md` for the contract; `vahtovik check` checks the extensions.
 
 By default the page listens only on this machine, so it has no password. To open it from another device, forward the port over Secure Shell: `ssh -L 8765:localhost:8765 <machine>`, then open `http://localhost:8765` there. `--host 0.0.0.0` opens it to the whole network, and then anyone who can reach the machine sees your workers. `--port` changes the port.
 
 ## Configuration
 
-- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the default model and effort (`opus`, the newest Opus, and `high`), model, effort and dollar cap per stage (`monitor`, `worker`, `watchdog`, `input`), how many worker turns work at once (`claude.parallel_turns`), the watchdog's pace and notices, the warnings about the usage limits of the Claude accounts and the line at which new work moves to another account (`usage`), where notices go (`notices`), and vahtovik's channels. A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). A role or a worker may name several models (see Several models). The watchdog and input channels belong to neither, so only `vahtovik.yaml` sets them.
+- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the default model and effort (`opus`, the newest Opus, and `high`), model, effort and dollar cap per stage (`monitor`, `worker`, `watchdog`, `input`), how many worker turns work at once (`claude.parallel_turns`), the watchdog's pace and notices, the warnings about the usage limits of the Claude accounts and the line at which new work moves to another account (`usage`), where notices go (`notices`), vahtovik's channels, and the web page's extensions (`gui`). A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). A role or a worker may name several models (see Several models). The watchdog and input channels belong to neither, so only `vahtovik.yaml` sets them.
 - `knowledge/`, `roles/`, `pollers/`: see above. `paths: {data, knowledge, skills, roles, pollers}` in `vahtovik.yaml` can move these folders.
 - `knowledge/credentials/*.env`: all secrets; see The knowledge layer.
 
@@ -489,7 +500,7 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 | `acknowledge --text T [--to ID]` | for channel agents: send one short line at once that the person's messages arrived, with the session's context size added, such as "(22k)"; by default in reply to the last waiting message; once per batch, never retried |
 | `log [TEXT] [-n N] [-f]` | the last N journal lines (default 40, 0 for all) that contain TEXT; `-f` keeps showing new lines |
 | `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the Claude accounts, their priority, which sessions use each, and their usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
-| `gui [--host 127.0.0.1] [--port 8765]` | serve a web page of the workers: their headlines and status, the ones that finished more than 24 hours ago in a drop-down list; it only shows (see Web page) |
+| `gui [--host 127.0.0.1] [--port 8765]` | serve a web page of the workers: a card per worker, in rows by status, the ones that finished more than 24 hours ago in a drop-down list, and a page of details per worker; it only shows, and extensions add your own information (see Web page) |
 | `install-timer [--every 1m]` | start vahtovik periodically with a systemd user timer |
 | `uninstall-timer` | remove that timer |
 | `check` | validate the config, the knowledge layer, the skills and credentials of roles, sources and channels, `claude`, the Claude accounts (who each is logged in as, its token, its link to the shared conversations, its trust of the project folder), and tmux |

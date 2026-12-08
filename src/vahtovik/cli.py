@@ -705,6 +705,16 @@ def cmd_check(args) -> int:
         needed = ("required_env", "input_env") if channel.input else ("required_env",)
         problems += _check_skills(cfg, f"channel {name}", [channel.skill], channel.credentials, channel.env, needed,
                                   shared=False)
+    for name in cfg.gui.skills:
+        where = f"gui extension {name}"
+        try:
+            skill = knowledge.load(cfg, name)
+        except knowledge.SkillError as exc:
+            problems.append(f"{where}: {exc}")
+            continue
+        if not _executable(skill.dir / "gui"):
+            problems.append(f"{where}: {skill.dir / 'gui'} is missing or not executable")
+        problems += _check_skills(cfg, where, [name], shared=False)
     for role in cfg.roles.values():
         problems += _check_skills(cfg, f"role {role.name}", role.skills, role.credentials)
         if not role.description:

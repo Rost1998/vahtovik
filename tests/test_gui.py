@@ -1,4 +1,6 @@
+import json
 import sqlite3
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -6,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from vahtovik import gui
+from vahtovik import cli, context_file, gui, workers
+from vahtovik.config import ConfigError
 from vahtovik.state import State
 from vahtovik.util import utc_iso
 
@@ -15,62 +18,193 @@ def _hours_ago(hours: float) -> str:
     return utc_iso(datetime.now(timezone.utc) - timedelta(hours=hours))
 
 
-def _workers(state) -> None:
-    """A worker that waits for a person, one it spawned that runs, one that finished an hour ago, and one, with
-    HTML in its title, that a poller spawned and that finished two days ago."""
-    state.add_worker("aaaaaa", "r1", "busy", "Busy one", [], "person", None)
-    state.add_worker("dddddd", "r1", "child", "Running child", [], "worker:aaaaaa", "aaaaaa")
-    state.add_worker("bbbbbb", "r1", "fresh", "Fresh one", [], "person", None)
-    state.add_worker("cccccc", "r1", "old", "<b>Old</b> one", [], "poller:p1", None)
-    state.set_status("aaaaaa", "waiting", "waiting for a person's answer", questions=["Why?", "When?"])
-    state.prompt_submitted("dddddd")
-    for worker_id, hours in (("bbbbbb", 1), ("cccccc", 48)):
-        state.set_status(worker_id, "finished")
-        state.execute("UPDATE workers SET status_at = ? WHERE id = ?", _hours_ago(hours), worker_id)
-    for worker_id, hours in (("aaaaaa", 3), ("dddddd", 0), ("bbbbbb", 1), ("cccccc", 48)):  # dddddd changed last
-        state.execute("UPDATE workers SET updated_at = ? WHERE id = ?", _hours_ago(hours), worker_id)
+def _workers(cfg, state) -> dict:
+    """A worker in each status, by key: busy (running), bg (background), later (scheduled), asks (waiting, spawned
+    by busy), lazy (idle), fresh (finished an hour ago), and old (finished two days ago, spawned by a poller, with
+    HTML in its title). Returns their rows."""
+    made = {}
+    for key, title, spawned_by in (("busy", "Busy one", "person"), ("bg", "Background one", "person"),
+                                   ("later", "Later one", "person"), ("asks", "Asks one", None),
+                                   ("lazy", "Lazy one", "person"), ("fresh", "Fresh one", "person"),
+                                   ("old", "<b>Old</b> one", "poller:p1")):
+        parent = made["busy"]["id"] if spawned_by is None else None
+        made[key] = workers.create(cfg, state, "r1", key, title, spawned_by or f"worker:{parent}", parent)
+    ids = {key: row["id"] for key, row in made.items()}
+    state.prompt_submitted(ids["busy"])
+    state.set_summary(ids["busy"], "Reads the changelog.")
+    state.set_status(ids["bg"], "background", "waits for the test run")
+    state.set_status(ids["later"], "scheduled", "waits for the release")
+    state.set_schedule(ids["later"], utc_iso(datetime.now(timezone.utc) + timedelta(hours=1)), "check the release")
+    state.set_status(ids["asks"], "waiting", "waiting for a person's answer", questions=["Which chat?", "When?"])
+    for key, hours in (("fresh", 1), ("old", 48)):
+        state.set_status(ids[key], "finished")
+        state.execute("UPDATE workers SET status_at = ? WHERE id = ?", _hours_ago(hours), ids[key])
+    return {key: state.worker(worker_id) for key, worker_id in ids.items()}
 
 
-def test_the_page_shows_each_worker_with_its_headline_and_status(project):
+def _read(cfg, build, *args):
+    reader = State.reader(cfg.db_path)
+    try:
+        return build(cfg, reader, *args)
+    finally:
+        reader.close()
+
+
+def _sections(page: str) -> dict[str, str]:
+    """The main page's rows, by their label, and the drop-down list as "old"."""
+    main, _, old = page.partition("<details>")
+    rows = {}
+    for part in main.split("<h2>")[1:]:
+        label, _, cards = part.partition("</h2>")
+        rows[label] = cards
+    return {**rows, "old": old}
+
+
+def test_the_main_page_shows_a_card_per_worker_in_rows_by_status(project):
     cfg, state, _claude = project.load()
-    _workers(state)
-    reader = State.reader(cfg.db_path)
-    page = gui.page(cfg, reader)
-    reader.close()
-    main, details = page.split("<details>")
-    assert '<h2>r1<span class="about">Follows one product.</span></h2>' in main
-    assert ('<span class="title">Busy one</span><span class="status s-waiting">waiting</span></div>'
-            '<div class="detail">waiting for a person&#x27;s answer, 2 open questions, since ') in main
-    assert '<div class="origin">aaaaaa-busy · spawned by the person</div>' in main
-    assert '<div class="origin">dddddd-child · spawned by worker aaaaaa-busy</div>' in main  # its parent spawned it
-    assert main.index("Busy one") < main.index("Running child") < main.index("Fresh one")  # a person's work first
-    assert "Old" not in main
-    assert "<summary>Finished more than 24 hours ago (1)</summary>" in details
-    assert '<span class="title">&lt;b&gt;Old&lt;/b&gt; one</span>' in details
-    assert "cccccc-old · spawned by poller p1" in details
-    assert "<b>Old</b>" not in page
+    made = _workers(cfg, state)
+    page = _read(cfg, gui.page)
+    rows = _sections(page)
+    assert list(rows) == ["running · background", "scheduled", "waiting · failed · idle", "finished", "old"]
+    assert "Busy one" in rows["running · background"] and "Background one" in rows["running · background"]
+    assert "Later one" in rows["scheduled"]
+    assert rows["waiting · failed · idle"].index("Asks one") < rows["waiting · failed · idle"].index("Lazy one")
+    assert "Fresh one" in rows["finished"] and "Old" not in rows["finished"]
+    busy = made["busy"]["id"]
+    assert (f'<a class="card" href="/worker/{busy}"><div class="title clamp">Busy one</div>'
+            '<div class="doing clamp">Reads the changelog.</div><div class="foot"><span class="role">[r1]</span>'
+            '<span class="st s-running">running</span></div></a>') in rows["running · background"]
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert ("at " if later.astimezone().date() == datetime.now().astimezone().date() else "") in rows["scheduled"]
+    assert '<span class="st s-scheduled">' in rows["scheduled"] and ">scheduled<" not in rows["scheduled"]
+    assert "<summary>finished more than 24 hours ago (1)</summary>" in page
+    assert '<div class="title clamp">&lt;b&gt;Old&lt;/b&gt; one</div>' in rows["old"] and "<b>Old</b>" not in page
+    assert "Follows one product." not in page  # no role descriptions
 
 
-def test_the_page_without_workers(project):
-    cfg, _state, _claude = project.load()
-    reader = State.reader(cfg.db_path)
-    page = gui.page(cfg, reader)
-    reader.close()
-    assert '<p class="none">No workers.</p>' in page and "<details>" not in page
+def test_a_row_without_workers_is_left_out(project):
+    cfg, state, _claude = project.load()
+    workers.create(cfg, state, "r1", "lazy", "Lazy one", "person")
+    assert list(_sections(_read(cfg, gui.page))) == ["waiting · failed · idle", "old"]
+    state.execute("DELETE FROM workers")
+    assert '<p class="muted">No workers.</p>' in _read(cfg, gui.page)
+
+
+def test_the_worker_page_shows_all_about_the_worker(project):
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
+    asks, busy = made["asks"], made["busy"]
+    state.add_artifact(asks["id"], "a1", "p1", "src-a", "First item", "https://example.com/a1", "poller",
+                       "processed", "a1.json")
+    state.add_artifact(asks["id"], "a2", "p1", "src-a", "Second item", "javascript:alert(1)", "poller", "new",
+                       "a2.json")
+    state.add_watch(busy["id"], asks["id"])
+    context_file.replace_section(workers.context_md(cfg, asks), "Summary", "The line is at 0.13.4.\n")
+    page = _read(cfg, gui.worker_page, asks["id"])
+    assert '<a href="/">← all workers</a>' in page
+    assert '<h1>Asks one</h1><span><span class="role">[r1]</span> <span class="st s-waiting">waiting</span>' in page
+    assert "<dt>Questions</dt><dd>Which chat?<br>When?</dd>" in page
+    assert (f'<dt>Parent</dt><dd><a href="/worker/{busy["id"]}">{workers.name(busy)}</a> (running)</dd>') in page
+    assert f"<dt>Watched by</dt><dd><a href=\"/worker/{busy['id']}\">" in page
+    assert f"<dt>Spawned</dt><dd>by worker {workers.name(busy)} on " in page
+    assert f"<dt>Folder</dt><dd>{workers.folder(cfg, asks)}</dd>" in page
+    assert page.index("Second item") < page.index("First item")  # the newest artifact first
+    assert '<a href="https://example.com/a1">First item</a>' in page
+    assert "javascript:" not in page.split("<script>")[0]  # a link only to a web address
+    assert '<div class="text">The line is at 0.13.4.</div>' in page
+    busy_page = _read(cfg, gui.worker_page, busy["id"])
+    assert f'<dt>Children</dt><dd><a href="/worker/{asks["id"]}">' in busy_page
+    assert "summary, from its context.md" not in busy_page  # it still says "Not processed yet"
+    assert _read(cfg, gui.worker_page, "zzzzzz") is None
 
 
 def test_the_page_only_reads_the_database(project):
     cfg, state, _claude = project.load()
-    _workers(state)
+    _workers(cfg, state)
     reader = State.reader(cfg.db_path)
     with pytest.raises(sqlite3.OperationalError, match="readonly"):
         reader.execute("UPDATE workers SET title = 'changed'")
     reader.close()
 
 
-def test_the_server_serves_the_page(project):
+def _extension(project, name: str, script: str, credentials: str | None = None) -> None:
+    folder = project.root / "knowledge" / "skills" / name
+    folder.mkdir(parents=True)
+    needs = f"credentials: [{name}]\n" if credentials else ""
+    (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Adds to the web page.\n{needs}---\nText.\n")
+    (folder / "gui").write_text(f"#!{sys.executable}\n{script}")
+    (folder / "gui").chmod(0o755)
+    if credentials:
+        project.credentials(name, credentials)
+
+
+PRS = """import json, os, sys
+worker = json.load(sys.stdin)
+if worker["role"] != "r1" or worker["status"] != "running":
+    print("{}")
+else:
+    print(json.dumps({
+        "card": ["PR #412 <i>passes</i>", "token " + ("set" if os.environ.get("PRS_TOKEN") else "missing"), "third"],
+        "rows": [{"label": "PR", "text": "#412 " + worker["title"], "url": "https://example.com/pr/412"},
+                 {"label": "Bad link", "text": "no link", "url": "javascript:alert(1)"}]}))
+"""
+
+
+def test_extensions_add_lines_to_cards_and_rows_to_worker_pages(project):
+    _extension(project, "prs", PRS, credentials="PRS_TOKEN=secret\n")
+    _extension(project, "failing", "import sys\nsys.exit('it broke')\n")
+    project.config(lambda data: data.update(gui={"skills": ["prs", "failing"], "every": "1h"}))
     cfg, state, _claude = project.load()
-    _workers(state)
+    made = _workers(cfg, state)
+    extensions = gui.Extensions(cfg)
+    assert "PR #412" not in _read(cfg, gui.page, extensions)  # the page does not wait for the scripts
+    extensions.wait()
+    rows = _sections(_read(cfg, gui.page, extensions))
+    busy = rows["running · background"].split(f'href="/worker/{made["busy"]["id"]}"')[1].split("</a>")[0]
+    assert ('<div class="doing clamp">Reads the changelog.</div>'
+            '<div class="extra">PR #412 &lt;i&gt;passes&lt;/i&gt;</div><div class="extra">token set</div>'
+            '<div class="foot">') in busy  # at most two lines, under what it does
+    assert "extra" not in rows["scheduled"] and "extra" not in rows["old"]
+    page = _read(cfg, gui.worker_page, made["busy"]["id"], extensions)
+    assert '<dt>PR</dt><dd><a href="https://example.com/pr/412">#412 Busy one</a></dd>' in page
+    assert "<dt>Bad link</dt><dd>no link</dd>" in page
+    assert '<dt>failing</dt><dd><span class="muted">gui failed: it broke</span></dd>' in page
+    assert "secret" not in page
+
+
+def test_an_extension_runs_again_once_its_answer_is_old(project, monkeypatch):
+    _extension(project, "count", "import json, pathlib\npath = pathlib.Path('count.txt')\n"
+                                  "n = int(path.read_text()) + 1 if path.exists() else 1\npath.write_text(str(n))\n"
+                                  "print(json.dumps({'card': [f'run {n}']}))\n")
+    project.config(lambda data: data.update(gui={"skills": ["count"], "every": "1h"}))
+    cfg, state, _claude = project.load()
+    workers.create(cfg, state, "r1", "lazy", "Lazy one", "person")
+    extensions = gui.Extensions(cfg)
+    for _ in range(3):
+        _read(cfg, gui.page, extensions)
+        extensions.wait()
+    assert "run 1" in _read(cfg, gui.page, extensions)
+    clock = [gui.time.monotonic() + 3601]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: clock[0])
+    assert "run 1" in _read(cfg, gui.page, extensions)  # the old answer, while the script runs again
+    extensions.wait()
+    assert "run 2" in _read(cfg, gui.page, extensions)
+
+
+def test_gui_settings_and_check(project, capsys):
+    project.config(lambda data: data.update(gui={"skills": ["nope"], "every": "30s"}))
+    cfg, _state, _claude = project.load()
+    assert cfg.gui.skills == ["nope"] and cfg.gui.every == timedelta(seconds=30)
+    cli.main(["check"])
+    assert "problem: gui extension nope: " in capsys.readouterr().out
+    project.config(lambda data: data.update(gui={"skils": ["nope"]}))
+    with pytest.raises(ConfigError, match="gui: unknown setting skils"):
+        project.load()
+
+
+def test_the_server_serves_the_pages(project):
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
     server = gui.make_server(cfg, "127.0.0.1", 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -78,8 +212,21 @@ def test_the_server_serves_the_page(project):
         with urllib.request.urlopen(f"{base}/") as answer:
             assert answer.headers["Content-Type"] == "text/html; charset=utf-8"
             assert "Busy one" in answer.read().decode()
-        with pytest.raises(urllib.error.HTTPError, match="404"):
-            urllib.request.urlopen(f"{base}/other")
+        with urllib.request.urlopen(f"{base}/worker/{made['asks']['id']}") as answer:
+            assert "Which chat?" in answer.read().decode()
+        for path in ("/worker/zzzzzz", "/other"):
+            with pytest.raises(urllib.error.HTTPError, match="404"):
+                urllib.request.urlopen(f"{base}{path}")
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_script_gets_the_worker(project):
+    _extension(project, "echo", "import json, sys\nprint(json.dumps({'card': [json.dumps(json.load(sys.stdin))]}))\n")
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "lazy", "Lazy one", "person")
+    answer = gui.run_script(cfg, "echo", json.dumps(gui._worker_json(cfg, state, row)))
+    worker = json.loads(answer.card[0])
+    assert worker["name"] == workers.name(row) and worker["role"] == "r1" and worker["status"] == "idle"
+    assert worker["folder"] == str(workers.folder(cfg, row)) and worker["context_md"].endswith("context.md")

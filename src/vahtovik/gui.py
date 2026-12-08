@@ -1,46 +1,81 @@
-"""The web page of the workers: each one's headline, where it came from, and its status, for a person to look at.
+"""The web page of the workers: a card per worker, in rows by status, and a page of details per worker.
 
 `vahtovik gui` serves it with Python's own web server. Each request reads the database once, only for reading, and
 builds the whole page, which has its styles in itself and loads nothing else. A small script in the page loads it
-again every few seconds. The page only shows: changes go through the vahtovik agent and vahtovik's commands."""
+again every few seconds. The page only shows: changes go through the vahtovik agent and vahtovik's commands.
+
+Extensions add a person's own information: a skill named in `gui.skills` of vahtovik.yaml, with a `gui` script. The
+script gets a worker as JSON on its standard input and prints lines for the worker's card and rows for its page.
+The page never waits for a script: it shows each script's last answer, and runs the script again in the background
+once that answer is older than `gui.every`."""
 
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import operations, workers
+from . import context_file, knowledge, operations, workers
 from .config import Config, ConfigError
 from .state import State
-from .util import human, plural
+from .util import human, plural, run_json_script
 
 REFRESH_SECONDS = 5
-NEEDS_PERSON = ("waiting", "maintenance", "failed")  # first in their role: a person has to act
-REASON_SHOWN = 300  # a longer status reason is cut
+SCRIPT_TIMEOUT = 10  # seconds a `gui` script may run
+SCRIPTS_AT_ONCE = 4
+CARD_LINES = 2  # extension lines a card shows at most
+TEXT_SHOWN = 300  # a longer text from a script is cut
+ROWS = [  # the rows of the main page, top to bottom; a status that is in none goes to the third
+    ("running · background", ("running", "background")),
+    ("scheduled", ("scheduled",)),
+    ("waiting · failed · idle", ("waiting", "maintenance", "failed", "idle")),
+    ("finished", ("finished",)),
+]
+NEEDS_PERSON = ("waiting", "maintenance", "failed")  # first in their row
+SUMMARY_PLACEHOLDER = "_Not processed yet._"  # what context.md's Summary says before a worker writes it
 
 STYLE = """
-:root{color-scheme:light dark;--fg:#1d1d1f;--dim:#6e6e73;--line:#dcdce1;--bg:#fff}
-@media (prefers-color-scheme:dark){:root{--fg:#ececf0;--dim:#9a9aa3;--line:#38383e;--bg:#161618}}
-body{margin:0 auto;max-width:56rem;padding:.5rem 1rem 2rem;font:15px/1.4 system-ui,sans-serif;color:var(--fg);
+:root{color-scheme:light dark;--fg:#1d1d1f;--dim:#6e6e73;--line:#dcdce1;--bg:#f6f6f8;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--fg:#ececf0;--dim:#9a9aa3;--line:#38383e;--bg:#121214;--card:#1c1c1f}}
+body{margin:0 auto;max-width:72rem;padding:.5rem 1rem 2rem;font:15px/1.4 system-ui,sans-serif;color:var(--fg);
 background:var(--bg)}
+a{color:inherit}
 header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line)}
-h1{font-size:1.2rem;margin:.5rem 0}
-h2{font-size:1rem;margin:1.5rem 0 .2rem}
-.about{font-weight:normal;color:var(--dim);margin-left:.6rem}
-ul{list-style:none;margin:0;padding:0}
-li{padding:.5rem 0;border-bottom:1px solid var(--line)}
-.head{display:flex;justify-content:space-between;align-items:start;gap:1rem}
-.title{font-weight:600}
-.detail,.origin,.time,.none{color:var(--dim);font-size:.85rem}
-.status{font-size:.8rem;padding:0 .5rem;border-radius:.6rem;white-space:nowrap;background:#8883}
-.s-running{background:#2f6fde;color:#fff}
-.s-waiting,.s-maintenance{background:#e3a300;color:#000}
-.s-failed{background:#d93025;color:#fff}
-.s-finished{background:#2e9d4f;color:#fff}
-details{margin-top:2rem}
-summary{cursor:pointer;color:var(--dim)}
+header h1{font-size:1.2rem;margin:.5rem 0}
+header a{text-decoration:none}
+.time,h2,summary,.muted{color:var(--dim)}
+.time{font-size:.85rem}
+h2{font-size:.8rem;font-weight:normal;margin:1.2rem 0 .4rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(14rem,1fr));gap:.75rem}
+.card{display:flex;flex-direction:column;min-height:9.5rem;padding:.6rem .75rem;border:1px solid var(--line);
+border-radius:.5rem;background:var(--card);text-decoration:none}
+.card:hover{border-color:var(--dim)}
+.clamp{display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden}
+.title{font-weight:600;-webkit-line-clamp:2;padding-bottom:.35rem;margin-bottom:.35rem;
+border-bottom:1px solid var(--line)}
+.doing{font-size:.85rem;-webkit-line-clamp:3}
+.extra{font-size:.8rem;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.foot{margin-top:auto;padding-top:.4rem;display:flex;justify-content:space-between;gap:.5rem;font-size:.8rem}
+.role{color:var(--dim)}
+.st{font-weight:600;white-space:nowrap}
+.s-running{color:#2f6fde}.s-background{color:#8e44c9}.s-waiting{color:#c98a00}
+.s-failed,.s-maintenance{color:#d93025}.s-finished{color:#2e9d4f}.s-idle,.s-scheduled,.s-archived{color:var(--dim)}
+details{margin-top:1.5rem}
+summary{cursor:pointer}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;margin-top:1rem}
+.head h1{font-size:1.3rem;margin:0}
+dl{display:grid;grid-template-columns:8rem 1fr;gap:.3rem 1rem;margin:1rem 0}
+dt{color:var(--dim)}
+dd{margin:0;overflow-wrap:anywhere}
+table{border-collapse:collapse;font-size:.9rem}
+td{padding:.15rem 1rem .15rem 0;vertical-align:top;overflow-wrap:anywhere}
+.text{white-space:pre-wrap;overflow-wrap:anywhere}
 .offline .time::after{content:" · not up to date: the page could not load again";color:#d93025}
 """
 
@@ -62,67 +97,274 @@ setInterval(async () => {
 """ % (REFRESH_SECONDS * 1000)
 
 
-def page(cfg: Config, state: State) -> str:
-    """The whole page: the workers by role, and at the bottom, in a drop-down list, the ones that finished more
-    than operations.FINISHED_SHOWN ago. Archived workers are left out."""
+# extensions
+
+@dataclass
+class Answer:
+    """What one extension's script printed for one worker."""
+    skill: str
+    at: float  # time.monotonic() when the script ended
+    card: list[str] = field(default_factory=list)
+    rows: list[dict] = field(default_factory=list)  # label, text, and maybe url
+    error: str | None = None
+
+
+class Extensions:
+    """The last answer of each extension's script for each worker, kept in memory. `answers` gives them at once,
+    and runs a script again in the background when its answer is older than `gui.every`, or when there is none."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.last: dict[tuple[str, str], Answer] = {}
+        self.running: set[tuple[str, str]] = set()
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=SCRIPTS_AT_ONCE, thread_name_prefix="gui-script")
+
+    def answers(self, state: State, row) -> list[Answer]:
+        found, now = [], time.monotonic()
+        for skill in self.cfg.gui.skills:
+            key = (skill, row["id"])
+            with self.lock:
+                answer = self.last.get(key)
+                start = (answer is None or now - answer.at >= self.cfg.gui.every.total_seconds()) \
+                    and key not in self.running
+                if start:
+                    self.running.add(key)
+            if start:
+                try:
+                    worker = json.dumps(_worker_json(self.cfg, state, row))
+                except Exception:
+                    with self.lock:
+                        self.running.discard(key)
+                    raise
+                self.pool.submit(self._run, skill, key, worker)
+            if answer is not None:
+                found.append(answer)
+        return found
+
+    def _run(self, skill: str, key: tuple[str, str], worker: str) -> None:
+        try:
+            answer = run_script(self.cfg, skill, worker)
+        except Exception as exc:  # noqa: BLE001 - one script's failure shows on the page, and the others go on
+            answer = Answer(skill, time.monotonic(), error=f"{type(exc).__name__}: {exc}")
+        with self.lock:
+            self.last[key] = answer
+            self.running.discard(key)
+
+    def wait(self) -> None:
+        """Until no script runs (for tests)."""
+        while True:
+            with self.lock:
+                if not self.running:
+                    return
+            time.sleep(0.02)
+
+
+def _worker_json(cfg: Config, state: State, row) -> dict:
+    """The worker as a `gui` script gets it."""
+    return {"id": row["id"], "name": workers.name(row), "role": row["role"], "key": row["key"],
+            "title": row["title"], "status": row["status"], "status_reason": row["status_reason"],
+            "doing": operations.doing(state, row), "spawned_by": row["spawned_by"], "parent": row["parent"],
+            "scheduled_at": row["scheduled_at"], "folder": str(workers.folder(cfg, row)),
+            "context_md": str(workers.context_md(cfg, row))}
+
+
+def run_script(cfg: Config, skill_name: str, worker: str) -> Answer:
+    """Run an extension's `gui` script for a worker (JSON), with the skill's credentials in its environment."""
+    skill = knowledge.load(cfg, skill_name)
+    env = {**os.environ, **knowledge.session_env(cfg, [skill])}
+    data, error = run_json_script(skill.dir / "gui", env, cfg.root, SCRIPT_TIMEOUT, stdin=worker)
+    if error:
+        return Answer(skill_name, time.monotonic(), error=error)
+    card, rows = data.get("card") or [], data.get("rows") or []
+    if not isinstance(card, list) or not all(isinstance(line, str) for line in card):
+        return Answer(skill_name, time.monotonic(), error="gui printed a `card` that is not a list of texts")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("label"), str)
+                                             and isinstance(r.get("text"), str) for r in rows):
+        return Answer(skill_name, time.monotonic(), error="gui printed `rows` that are not a list of objects with "
+                                                           "a `label` and a `text`")
+    rows = [{"label": r["label"], "text": r["text"], "url": r.get("url") if isinstance(r.get("url"), str) else None}
+            for r in rows]
+    return Answer(skill_name, time.monotonic(), card=card, rows=rows)
+
+
+# the main page
+
+def page(cfg: Config, state: State, extensions: Extensions | None = None) -> str:
+    """The main page: a card per worker, in rows by status, and at the bottom, in a drop-down list, the workers
+    that finished more than operations.FINISHED_SHOWN ago. Archived workers are left out."""
     rows = state.workers(None if cfg.scope is None else cfg.scope)
-    current, old = [], []
-    for row in rows:
-        (old if operations.finished_long_ago(row) else current).append(row)
-    body = _roles(cfg, state, current) or '<p class="none">No workers.</p>'
+    old = [r for r in rows if operations.finished_long_ago(r)]
+    current = [r for r in rows if not operations.finished_long_ago(r)]
+    sections = []
+    for number, (label, _statuses) in enumerate(ROWS):
+        members = [r for r in current if _row_of(r["status"]) == number]
+        if label == "scheduled":
+            members.sort(key=lambda r: r["scheduled_at"] or "")
+        members.sort(key=lambda r: r["status"] not in NEEDS_PERSON)  # stable: the order above stays
+        if members:
+            sections.append(f"<h2>{label}</h2>" + _cards(state, members, extensions))
+    body = "".join(sections) or '<p class="muted">No workers.</p>'
     if old:
         hours = operations.FINISHED_SHOWN // timedelta(hours=1)
-        body += (f"<details><summary>Finished more than {hours} hours ago ({len(old)})</summary>"
-                 f"{_roles(cfg, state, old)}</details>")
+        body += (f"<details><summary>finished more than {hours} hours ago ({len(old)})</summary>"
+                 f"{_cards(state, old, None)}</details>")
+    return _document('<header><h1>vahtovik</h1>' + _time() + "</header>" + body)
+
+
+def _row_of(status: str) -> int:
+    """The number of the row that a worker with this status is in; a status of no row goes to the third."""
+    return next((number for number, (_, statuses) in enumerate(ROWS) if status in statuses), 2)
+
+
+def _cards(state: State, rows: list, extensions: Extensions | None) -> str:
+    return '<div class="cards">' + "".join(_card(state, r, extensions) for r in rows) + "</div>"
+
+
+def _card(state: State, row, extensions: Extensions | None) -> str:
+    """A worker's card: its title, a line, what it does, its extensions' lines, its role and its status."""
+    lines = [line for a in (extensions.answers(state, row) if extensions else []) for line in a.card][:CARD_LINES]
+    status = row["status"]
+    right = _next_turn(row["scheduled_at"]) if status == "scheduled" and row["scheduled_at"] else status
+    return (f'<a class="card" href="/worker/{escape(row["id"])}">'
+            f'<div class="title clamp">{escape(row["title"])}</div>'
+            f'<div class="doing clamp">{escape(operations.doing(state, row))}</div>'
+            + "".join(f'<div class="extra">{escape(_cut(line))}</div>' for line in lines)
+            + f'<div class="foot"><span class="role">[{escape(row["role"])}]</span>'
+              f'<span class="st s-{escape(status)}">{escape(right)}</span></div></a>')
+
+
+def _next_turn(at: str) -> str:
+    """When a scheduled turn comes, short: "at 19:59" today, "Jan 01 09:00" another day, "due now" once due."""
+    moment = datetime.fromisoformat(at).astimezone()
+    now = datetime.now().astimezone()
+    if moment <= now:
+        return "due now"
+    return f"at {moment:%H:%M}" if moment.date() == now.date() else f"{moment:%b %d %H:%M}"
+
+
+# the page of one worker
+
+def worker_page(cfg: Config, state: State, worker_id: str, extensions: Extensions | None = None) -> str | None:
+    """All about one worker, also an archived one: what `vahtovik worker show` says, its extensions' rows, its
+    artifacts, and the Summary of its context.md. None for a worker that does not exist, or that the page may not
+    show."""
+    row = state.worker(worker_id)
+    if row is None or (cfg.scope is not None and row["role"] not in cfg.scope):
+        return None
+    status = "archived" if row["archived_at"] else row["status"]
+    facts = _facts(cfg, state, row)
+    for answer in extensions.answers(state, row) if extensions else []:
+        if answer.error:
+            facts.append((answer.skill, f'<span class="muted">{escape(_cut(answer.error))}</span>'))
+        facts += [(r["label"], _link(_cut(r["text"]), r["url"])) for r in answer.rows]
+    body = (f'<div class="head"><h1>{escape(row["title"])}</h1><span><span class="role">[{escape(row["role"])}]'
+            f'</span> <span class="st s-{escape(status)}">{escape(status)}</span></span></div>'
+            f'<div class="muted">{escape(workers.name(row))}</div>'
+            "<dl>" + "".join(f"<dt>{escape(label)}</dt><dd>{value}</dd>" for label, value in facts) + "</dl>")
+    artifacts = list(reversed(state.worker_artifacts(row["id"])))
+    if artifacts:
+        body += (f"<h2>artifacts ({len(artifacts)})</h2><table>"
+                 + "".join(f'<tr><td class="muted">{escape(a["status"] or "")}</td>'
+                           f'<td>{_link(a["title"] or a["id"], a["url"])}</td>'
+                           f'<td class="muted">{escape(_day(a["first_seen_at"]))}</td></tr>' for a in artifacts)
+                 + "</table>")
+    summary = context_file.section_text(workers.context_md(cfg, row), "Summary")
+    if summary and summary != SUMMARY_PLACEHOLDER:
+        body += f'<h2>summary, from its context.md</h2><div class="text">{escape(summary)}</div>'
+    return _document('<header><h1><a href="/">← all workers</a></h1>' + _time() + "</header>" + body)
+
+
+def _facts(cfg: Config, state: State, row) -> list[tuple[str, str]]:
+    """The worker's facts as (label, HTML) pairs; a fact with nothing to say is left out."""
+    facts = [("Doing", escape(operations.doing(state, row)))]
+    status = operations.status_with_reason(row)
+    if row["status_at"]:
+        status += f", since {human(datetime.fromisoformat(row['status_at']))}"
+    facts.append(("Status", escape(status)))
+    if row["archived_at"]:
+        facts.append(("Archived", escape(f"{human(datetime.fromisoformat(row['archived_at']))}: "
+                                         f"{row['archive_reason']}")))
+    if row["merged_into"]:
+        facts.append(("Merged into", _worker_link(state, row["merged_into"])))
+    questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
+    if questions:
+        facts.append(("Questions", "<br>".join(escape(q) for q in questions)))
+    if row["scheduled_at"]:
+        facts.append(("Next turn", escape(f"{human(datetime.fromisoformat(row['scheduled_at']))}"
+                                          + (f": {row['scheduled_reason']}" if row["scheduled_reason"] else ""))))
+    turn = state.latest_turn(row["id"])
+    if turn:
+        how = "not finished" if not turn["finished_at"] else ("finished" if turn["ok"] else f"failed: {turn['error']}")
+        about = (f"{plural(len(json.loads(turn['artifact_ids'] or '[]')), 'artifact')}, "
+                 f"{plural(len(json.loads(turn['message_ids'] or '[]')), 'message')}"
+                 + (", scheduled" if turn["scheduled_for"] else ""))
+        facts.append(("Turn", escape(f"started {human(datetime.fromisoformat(turn['started_at']))}, for {about}, "
+                                     f"{how}")))
+    try:
+        facts.append(("Model", escape(operations.settings_text(cfg, state, row))))
+    except Exception:  # noqa: BLE001 - its role is gone, or the account choice would write: leave it out
+        pass
+    facts.append(("Spawned", escape(f"by {workers.describe_spawner(state, row['spawned_by'])} on "
+                                    f"{human(datetime.fromisoformat(row['created_at']))}")))
+    if row["parent"]:
+        facts.append(("Parent", _worker_link(state, row["parent"])))
+    children = state.children(row["id"])
+    if children:
+        facts.append(("Children", ", ".join(_worker_link(state, c["id"], c) for c in children)))
+    watched, watchers = state.watched(row["id"]), state.watchers(row["id"])
+    if watched:
+        facts.append(("Watches", ", ".join(_worker_link(state, w["id"], w) for w in watched)))
+    if watchers:
+        facts.append(("Watched by", ", ".join(_worker_link(state, w["id"], w) for w in watchers)))
+    messages = state.inbox_counts(row["id"])
+    if messages:
+        facts.append(("Messages", escape(", ".join(f"{n} {s}" for s, n in sorted(messages.items())))))
+    window = state.window_record(row["id"])
+    session = row["session_id"] or "none yet"
+    if window and window["account"]:
+        session += f" · Claude account {window['account']}"
+    facts.append(("Session", escape(session)))
+    facts.append(("Folder", escape(str(workers.folder(cfg, row)))))
+    return facts
+
+
+def _worker_link(state: State, worker_id: str, row=None) -> str:
+    """A link to a worker's page, with its name and status; a worker that is gone is only its id."""
+    row = row if row is not None else state.worker(worker_id)
+    if row is None:
+        return escape(worker_id)
+    return f'<a href="/worker/{escape(row["id"])}">{escape(workers.name(row))}</a> ({escape(row["status"])})'
+
+
+def _link(text: str, url: str | None) -> str:
+    """The text, as a link when the url is a web address."""
+    if url and url.startswith(("http://", "https://")):
+        return f'<a href="{escape(url)}">{escape(text)}</a>'
+    return escape(text)
+
+
+def _day(value: str | None) -> str:
+    return human(datetime.fromisoformat(value)) if value else ""
+
+
+def _cut(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= TEXT_SHOWN else text[:TEXT_SHOWN - 3].rstrip() + "..."
+
+
+def _time() -> str:
+    return f'<span class="time">{datetime.now():%H:%M:%S}</span>'
+
+
+def _document(main: str) -> str:
     return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1"><title>vahtovik</title>'
-            f'<link rel="icon" href="data:,"><style>{STYLE}</style></head><body><main id="page">'
-            f'<header><h1>vahtovik</h1><span class="time">{datetime.now():%H:%M:%S}</span></header>'
-            f"{body}</main><script>{SCRIPT}</script></body></html>")
+            f'<link rel="icon" href="data:,"><style>{STYLE}</style></head><body><main id="page">{main}</main>'
+            f"<script>{SCRIPT}</script></body></html>")
 
 
-def _roles(cfg: Config, state: State, rows: list) -> str:
-    """The workers grouped by role, each role with its description. In a role, the workers that need a person
-    come first, then the rest, the most recently changed first."""
-    by_role: dict[str, list] = {}
-    for row in rows:  # State.workers gives the most recently changed first
-        by_role.setdefault(row["role"], []).append(row)
-    parts = []
-    for name, members in sorted(by_role.items()):
-        role = cfg.roles.get(name)
-        about = role.description if role else "its ROLE.md is gone"
-        members.sort(key=lambda r: r["status"] not in NEEDS_PERSON)
-        parts.append(f'<section><h2>{escape(name)}<span class="about">{escape(about)}</span></h2><ul>'
-                     + "".join(_worker(state, r) for r in members) + "</ul></section>")
-    return "".join(parts)
-
-
-def _worker(state: State, row) -> str:
-    """One worker: its title as the headline, its status, what goes with the status, and where it came from."""
-    status, detail = row["status"], _detail(row)
-    origin = [workers.name(row), f"spawned by {workers.describe_spawner(state, row['spawned_by'])}"]
-    if row["parent"] and row["spawned_by"] != f"worker:{row['parent']}":
-        parent = state.worker(row["parent"])
-        origin.append(f"parent {workers.name(parent) if parent else row['parent']}")
-    return (f'<li><div class="head"><span class="title">{escape(row["title"])}</span>'
-            f'<span class="status s-{escape(status)}">{escape(status)}</span></div>'
-            + (f'<div class="detail">{escape(detail)}</div>' if detail else "")
-            + f'<div class="origin">{escape(" · ".join(origin))}</div></li>')
-
-
-def _detail(row) -> str:
-    """What goes with the status: its reason, the open questions, the next scheduled turn, and since when."""
-    reason = " ".join((row["status_reason"] or "").split())
-    parts = [reason[:REASON_SHOWN - 3].rstrip() + "..." if len(reason) > REASON_SHOWN else reason]
-    if row["status"] == "waiting":
-        questions = json.loads(row["questions"] or "[]")
-        parts.append(plural(len(questions), "open question") if questions else "")
-    if row["scheduled_at"]:
-        parts.append(f"next turn {human(datetime.fromisoformat(row['scheduled_at']))}")
-    if row["status_at"]:
-        parts.append(f"since {human(datetime.fromisoformat(row['status_at']))}")
-    return ", ".join(filter(None, parts))
-
+# the web server
 
 def serve(cfg: Config, host: str, port: int) -> None:
     """Serve the page at http://host:port/ until Ctrl-C. The database must exist: open it with State() first."""
@@ -136,23 +378,31 @@ def serve(cfg: Config, host: str, port: int) -> None:
         server.server_close()
 
 
-def make_server(cfg: Config, host: str, port: int) -> ThreadingHTTPServer:
+def make_server(cfg: Config, host: str, port: int, extensions: Extensions | None = None) -> ThreadingHTTPServer:
     """The web server of the page, listening and ready to serve; port 0 takes a free one."""
+    extensions = extensions or Extensions(cfg)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path.split("?")[0] != "/":
-                self.send_error(404)
-                return
+            path = self.path.split("?")[0]
             try:
                 state = State.reader(cfg.db_path)
                 try:
-                    body = page(cfg, state).encode()
+                    if path == "/":
+                        text = page(cfg, state, extensions)
+                    elif path.startswith("/worker/"):
+                        text = worker_page(cfg, state, path.removeprefix("/worker/"), extensions)
+                    else:
+                        text = None
                 finally:
                     state.close()
             except Exception as exc:  # noqa: BLE001 - the page says what failed, and the server goes on
                 self.send_error(500, explain=f"{type(exc).__name__}: {exc}")
                 return
+            if text is None:
+                self.send_error(404)
+                return
+            body = text.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

@@ -23,7 +23,8 @@ Ask about anything unclear.
   - a role's `skills:` in its `ROLE.md`, for all its workers;
   - `vahtovik worker spawn --skill <skill>`, for one worker;
   - a poller source's `skill:`, for its monitoring session;
-  - a channel's `skill:` in `vahtovik.yaml`, for vahtovik's own messages.
+  - a channel's `skill:` in `vahtovik.yaml`, for vahtovik's own messages;
+  - `gui.skills` in `vahtovik.yaml`, for the web page of `vahtovik gui`.
 
 A skill's name is its folder name: lowercase words joined by hyphens. A specialized skill may not have a shared skill's name.
 
@@ -36,6 +37,7 @@ knowledge/skills/<skill>/scripts/...     optional
 knowledge/skills/<skill>/scan            optional: for poller sources with `scan: script`
 knowledge/skills/<skill>/send            optional: for reports, and for vahtovik's channels
 knowledge/skills/<skill>/receive         optional: for vahtovik's channels with `input`
+knowledge/skills/<skill>/gui             optional: adds the person's own information to the web page
 ```
 
 `SKILL.md`:
@@ -54,6 +56,7 @@ Then the instructions. Keep `SKILL.md` short and put long references into other 
 
 - **Source skills** (used by pollers): the parameters, how to run the scripts, what they print, what to use as the stable artifact id, and what to do on errors. Scripts take the parameters as arguments and `--state-dir <folder>` for "already seen" markers, and print only new items, preferably as JSON with an `error` field. A `scan` script follows the contract in `knowledge/README.md`; give a skill one when a script can tell its new items for certain, so a monitoring session starts only when there are new items.
 - **Reporting skills** (used by workers, and by vahtovik's channels): how a worker runs `send` (body on stdin, subject in `VAHTOVIK_SUBJECT`), and the formatting rules, such as markup and length limits. `send` and `receive` follow the contracts in `knowledge/README.md`. See `knowledge/skills/telegram/`.
+- **Web page extensions** (used by `vahtovik gui`): a `gui` script that gets a worker as JSON and prints lines for its card and rows for its page, by the contract in `knowledge/README.md`. Name the skill in `gui.skills` in `vahtovik.yaml`. It runs often, so keep it fast; it must not change anything.
 - **Knowledge skills**: plain reference, such as how a system works, a checklist, or a glossary. No scripts needed.
 
 Scripts use bash or the Python standard library, so they run with the system `python3`. Make them executable (`chmod +x`). They read secrets from environment variables, never from parameters.
