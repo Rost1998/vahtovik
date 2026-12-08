@@ -423,9 +423,9 @@ The second column says who wrote the line: a timer run, an `interactive` session
 - A click on a card opens the worker's page, `/worker/<id>`: what `vahtovik worker show` says, with links to its parent, children and watches, then its artifacts, the newest first, and the Summary of its `context.md`.
 - The pages load themselves again every 5 seconds, and the time at the top says when they last did. When they could not, a red note says so next to the time.
 - At the top of both pages are the usage limits of the Claude accounts, from each account's last usage check (see Usage limits).
-  - The `free` row shows, for each limit (`5-hour`, `weekly`, and weekly limits of single models, such as `weekly Fable`), what is left on the accounts that can get work, without the reserve above `usage.switch_at`. This is their sum, as a percent of what they could give.
+  - The `free` row shows, for each limit (`5-hour`, `weekly`, and weekly limits of single models, such as `weekly Fable`), what is left on the accounts that can get work, without the reserve above `usage.switch_at`. It is the sum over those accounts, so two free accounts show 194%.
   - Below it, each account shows what it has used of each limit, such as `5-hour 90% used`.
-  - Every number is coloured from green, when all is left, to red, when nothing is. Hovering over an account's number shows when that limit resets.
+  - Every number is coloured by the share that is left: green when all is left, red when nothing is. For `free`, the share is of what the accounts could give together, so 104% of 194% is about half. Hovering over an account's number shows when that limit resets.
   - A muted account and an account without fresh numbers are listed, but not counted in `free`.
 
 The page only shows; change things with the vahtovik agent or the commands. It is built on Python's standard library alone: each request reads the database once, only for reading, and builds a small page with its styles in it. It loads in a few milliseconds, and it shows no costs, which `vahtovik status` counts from Claude Code's session files.

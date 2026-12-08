@@ -368,9 +368,9 @@ def _header(cfg: Config, state: State, title: str) -> str:
 
 def _limits(cfg: Config, state: State) -> str:
     """The usage limits, from each account's last usage check. First what is left of each limit on the accounts
-    that can get work (accounts.in_use, with fresh numbers), without the reserve above `usage.switch_at`: their
-    sum, as a percent of what they could give. Then each account, with what it has used of each limit. Every
-    number is coloured by what is left. Empty without Claude accounts."""
+    that can get work (accounts.in_use, with fresh numbers), without the reserve above `usage.switch_at`: the sum
+    over those accounts, so two free accounts give 194%. Then each account, with what it has used of each limit.
+    Every number is coloured by the share that is left. Empty without Claude accounts."""
     if cfg.claude.auth != "subscription" or not accounts.names(cfg):
         return ""
     now, line, working = datetime.now(timezone.utc), cfg.usage.switch_at, set(accounts.in_use(cfg, state))
@@ -391,10 +391,10 @@ def _limits(cfg: Config, state: State) -> str:
         rows.append(f'<div><span class="who">{escape(name)}</span>{" · ".join(parts)}</div>')
     free = []
     for key, label in labels.items():
-        if key in left:
-            percent = sum(left[key]) / (line * len(left[key])) * 100
-            free.append(f"{escape(label)} {_coloured(f'{round(percent)}%', percent)}")
-    about = f"what is left below {line}% on the accounts that can get work"
+        if key in left:  # the sum, coloured by its share of what those accounts could give
+            free.append(f"{escape(label)} "
+                        f"{_coloured(f'{round(sum(left[key]))}%', sum(left[key]) / (line * len(left[key])) * 100)}")
+    about = f"the sum of what is left below {line}% on each account that can get work"
     return (f'<div class="limits"><div><span class="who" title="{escape(about)}">free</span>'
             f'{" · ".join(free) or "no usage numbers"}</div><div class="accounts">{"".join(rows)}</div></div>')
 

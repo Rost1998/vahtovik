@@ -268,10 +268,11 @@ def test_the_pages_show_what_is_left_of_the_usage_limits(project):
     for page in (_read(cfg, gui.page), _read(cfg, gui.worker_page, row["id"])):
         rows = _limit_rows(page)
         assert list(rows) == ["free", "main", "old", "spare", "work"]
-        # below the 97% line: 5-hour (7 + 97) / 194, weekly (40 + 77) / 194, Fable 77 / 97; spare is muted
-        assert rows["free"] == ('5-hour <b style="color:hsl(64,75%,45%)">54%</b> · '
-                                'weekly <b style="color:hsl(72,75%,45%)">60%</b> · '
-                                'weekly Fable <b style="color:hsl(95,75%,45%)">79%</b>')
+        # the sums below the 97% line: 5-hour 7 + 97, weekly 40 + 77, Fable 77; spare is muted. Each is coloured
+        # by its share of what the accounts could give: 104 of 194, 117 of 194, 77 of 97
+        assert rows["free"] == ('5-hour <b style="color:hsl(64,75%,45%)">104%</b> · '
+                                'weekly <b style="color:hsl(72,75%,45%)">117%</b> · '
+                                'weekly Fable <b style="color:hsl(95,75%,45%)">77%</b>')
         assert rows["main"].startswith('5-hour <b style="color:hsl(12,75%,45%)" title="has no reset time">90% used</b>')
         assert "weekly Fable <b" in rows["main"] and ">20% used</b>" in rows["main"]
         assert '5-hour <b style="color:hsl(120,75%,45%)" title="reset ' in rows["work"] and ">0% used</b>" in rows["work"]
