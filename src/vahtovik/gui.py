@@ -668,11 +668,11 @@ def _limits(cfg: Config, state: State) -> str:
     rows = []
     for name in accounts.names(cfg):
         parts = ["muted"] if accounts.muted(state, name) else []
-        numbers = _used(cfg, state, name, now)
+        numbers = usage_limits.used_now(cfg, state, name, now)
         if numbers is None:
             parts.append("no usage numbers")
         for meter, used in numbers or []:
-            labels.setdefault(meter.key, _label(meter))
+            labels.setdefault(meter.key, usage_limits.label(meter))
             parts.append(f'{escape(labels[meter.key])} '
                          f'{_coloured(f"{round(used)}% used", 100 - used, usage_limits.resets(meter, now))}')
             if name in working:
@@ -686,28 +686,6 @@ def _limits(cfg: Config, state: State) -> str:
     about = f"the sum of what is left below {line}% on each account that can get work"
     return (f'<div class="limits"><div><span class="who" title="{escape(about)}">free</span>'
             f'{" · ".join(free) or "no usage numbers"}</div><div class="accounts">{"".join(rows)}</div></div>')
-
-
-def _used(cfg: Config, state: State, name: str, now: datetime) -> list[tuple[usage_limits.Meter, float]] | None:
-    """Each limit of the account and the percent it has used, at its last usage check; a limit that has reset
-    since then has used nothing. None without fresh numbers, which accounts.level does not count either."""
-    found = usage_limits.last(state, name)
-    if not found or not found[1] or now - found[0] > max(accounts.STALE, 3 * cfg.usage.every):
-        return None
-    numbers = []
-    for meter in found[1]:
-        reset = usage_limits.when(meter.resets_at)
-        numbers.append((meter, 0.0 if reset and reset <= now else min(100.0, max(0.0, meter.percent))))
-    return numbers
-
-
-def _label(meter: usage_limits.Meter) -> str:
-    """A limit's short name: "5-hour", "weekly", "weekly Fable"."""
-    if meter.key == "session":
-        return "5-hour"
-    if meter.key == "weekly_all":
-        return "weekly"
-    return meter.name.removeprefix("the ").removesuffix(" limit")
 
 
 def _coloured(text: str, left: float, title: str | None = None) -> str:

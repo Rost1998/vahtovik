@@ -241,6 +241,28 @@ def last(state: State, account: str) -> tuple[datetime, list[Meter]] | None:
     return datetime.fromisoformat(data["at"]), [Meter(**m) for m in data["meters"]]
 
 
+def used_now(cfg: Config, state: State, account: str, now: datetime) -> list[tuple[Meter, float]] | None:
+    """Each limit of the account and the percent it has used, at its last usage check; a limit that has reset
+    since then has used nothing. None without fresh numbers, which accounts.level does not count either."""
+    found = last(state, account)
+    if not found or not found[1] or now - found[0] > max(accounts.STALE, 3 * cfg.usage.every):
+        return None
+    numbers = []
+    for meter in found[1]:
+        reset = when(meter.resets_at)
+        numbers.append((meter, 0.0 if reset and reset <= now else min(100.0, max(0.0, meter.percent))))
+    return numbers
+
+
+def label(meter: Meter) -> str:
+    """A limit's short name: "5-hour", "weekly", "weekly Fable"."""
+    if meter.key == "session":
+        return "5-hour"
+    if meter.key == "weekly_all":
+        return "weekly"
+    return meter.name.removeprefix("the ").removesuffix(" limit")
+
+
 def failure(state: State, account: str) -> str:
     """The error of the account's last check, when that check failed."""
     return state.get_meta(_key("usage_error", account)) or ""
