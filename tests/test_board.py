@@ -332,3 +332,51 @@ def test_the_session_view_is_the_window_with_its_history_or_the_end_of_the_conve
         captured.append((target, colours, history)) or "old line\n\x1b[1m> \x1b[0mready\n\n\n"))
     assert the_board.screen(worker) == board.SessionView(True, "old line\n\x1b[1m> \x1b[0mready")
     assert captured == [("@7", True, board.SCREEN_HISTORY)]
+
+
+def test_the_files_that_context_md_names_inside_the_worker_folder(tmp_path):
+    folder = tmp_path / "w"
+    (folder / "notes").mkdir(parents=True)
+    (folder / "notes" / "report.md").write_text("Report.")
+    (folder / "artifacts").mkdir()
+    (folder / "artifacts" / "a1.json").write_text("{}")
+    (folder / "context.md").write_text("x")
+    (tmp_path / "secret.txt").write_text("no")
+    text = (f"See notes/report.md, then `artifacts/a1.json` and {folder}/notes/report.md again. Not ../secret.txt, "
+            "/etc/passwd, missing.md or context.md.")
+    assert board.referred_files(folder, text) == [folder / "notes" / "report.md", folder / "artifacts" / "a1.json"]
+
+
+def test_a_long_context_md_keeps_its_top_sections_and_the_end_of_its_work_log(monkeypatch):
+    monkeypatch.setattr(board, "BRIEF_CONTEXT", 400)
+    text = "# T\n## Summary\nThe state.\n## Work log\n" + "".join(f"### entry {n}\nDid {n}.\n" for n in range(100))
+    fitted = board.fit_context(text)
+    assert len(fitted) <= 400 and fitted.startswith("# T\n## Summary\nThe state.\n## Work log\n(the older")
+    assert fitted.endswith("### entry 99\nDid 99.\n")
+
+
+def test_a_brief_from_context_md_and_its_files_again_only_when_they_change(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    folder = workers.folder(cfg, row)
+    (folder / "notes.md").write_text("Release notes of 2.1.14.")
+    context_file.replace_section(workers.context_md(cfg, row), "Summary", "Released 2.1.14; see notes.md.")
+    project.queue({"mode": "print", "result": "**Now:** Released 2.1.14.\n\n**How it got here:**\n- 15:31: built"})
+    the_board = board.Board(cfg)
+    worker = the_board.page(row["id"]).worker
+    the_board.ask_brief(worker)
+    the_board.briefs.wait()
+    [call] = project.calls()
+    assert "**How it got here:**" in call["args"][call["args"].index("--system-prompt") + 1]
+    assert "Released 2.1.14; see notes.md." in call["prompt"]
+    assert '<file path="notes.md">\nRelease notes of 2.1.14.\n</file>' in call["prompt"]
+    assert the_board.brief(worker).text == "**Now:** Released 2.1.14.\n\n**How it got here:**\n- 15:31: built"
+    the_board.ask_brief(worker)
+    the_board.briefs.wait()
+    assert len(project.calls()) == 1  # nothing changed
+    monkeypatch.setattr(board, "BRIEF_AGAIN", timedelta(0))
+    (folder / "notes.md").write_text("Release notes of 2.1.15.")
+    project.queue({"mode": "print", "result": "**Now:** Released 2.1.15."})
+    the_board.ask_brief(worker)
+    the_board.briefs.wait()
+    assert len(project.calls()) == 2 and the_board.brief(worker).text == "**Now:** Released 2.1.15."

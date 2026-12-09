@@ -188,11 +188,13 @@ class Summaries:
             time.sleep(0.02)
 
 
-def write(cfg: Config, facts: dict, system: str, prompt: str, what: str) -> Written:
+def write(cfg: Config, facts: dict, system: str, prompt: str, what: str, lines: bool = False,
+          shown: int = SHOWN) -> Written:
     """Ask an AI session, with the stage `digest`'s settings, for a short text about a worker. `facts` has the
     worker's id, label, name and role; `what` names the text in the journal, such as "the web page's short
-    summary". It runs on a Claude account like vahtovik's other sessions, without the reserve, and its cost counts
-    in `vahtovik status`."""
+    summary". The answer becomes one line, unless `lines` (for Markdown), and is cut at `shown` characters. It runs
+    on a Claude account like vahtovik's other sessions, without the reserve, and its cost counts in
+    `vahtovik status`."""
     state = State(cfg.db_path)
     try:
         settings = cfg.stage("digest")
@@ -210,9 +212,10 @@ def write(cfg: Config, facts: dict, system: str, prompt: str, what: str) -> Writ
         state.log_session(None, "digest", facts["role"], facts["name"], result)
     finally:
         state.close()
-    text = " ".join((result.text or "").split()).strip('"')
+    raw = result.text or ""
+    text = "\n".join(line.rstrip() for line in raw.strip().splitlines()) if lines else " ".join(raw.split()).strip('"')
     if not result.ok or not text:
         log.warning("%s: Could not write %s: %s", facts["label"], what, result.error or "no answer")
         return None, result.error or "no answer", RETRY
     log.info("%s: Wrote %s in %s, $%.4f", facts["label"], what, duration(result.duration_s), result.cost_usd)
-    return text[:SHOWN], None, RETRY
+    return text[:shown], None, RETRY
