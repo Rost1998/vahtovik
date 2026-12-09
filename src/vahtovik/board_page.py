@@ -1,8 +1,8 @@
 """A worker's page in the terminal list (`vahtovik board`): a click or Enter on a worker opens it, Escape goes back.
 
-Top to bottom: the worker's three lines from the list; all that vahtovik knows about it and its artifacts; its
-session's screen, read-only, with the history above it to scroll back to; the Tell bar, which passes a message as
-`vahtovik tell` does; and the brief, an AI text of what the worker has now and how it got there.
+Top to bottom: the worker's three lines from the list; all that vahtovik knows about it; its artifacts, folded; the
+brief, an AI text of what the worker has now and how it got there; its session's screen, read-only, with the history
+above it to scroll back to; and the Tell bar, which passes a message as `vahtovik tell` does.
 
 As in the list, the interface's own thread only draws: the page's data is read every PAGE_EVERY seconds and the
 screen every SCREEN_EVERY seconds, each in a thread of its own, and drawn only when it changed. The screen's
@@ -20,7 +20,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Footer, Input, Static
+from textual.widgets import Collapsible, Footer, Input, Static
 
 from . import board, operations
 from .board_app import SPINNER, worker_block
@@ -32,14 +32,17 @@ SCREEN_EVERY = 1.0  # seconds between two reads of the worker's screen
 
 
 def facts_table(page: board.Page) -> RenderableType:
-    """All that vahtovik knows about the worker, then its artifacts, the newest first."""
+    """All that vahtovik knows about the worker."""
     facts = Table.grid(padding=(0, 2))
     facts.add_column(style="dim", no_wrap=True)
     facts.add_column(ratio=1)
     for fact in page.facts:
         facts.add_row(fact.label, fact.text)
-    if not page.artifacts:
-        return facts
+    return facts
+
+
+def artifacts_table(page: board.Page) -> RenderableType:
+    """The worker's artifacts, the newest first."""
     artifacts = Table.grid(padding=(0, 2))
     artifacts.add_column(style="dim", no_wrap=True)
     artifacts.add_column(ratio=1)
@@ -49,7 +52,7 @@ def facts_table(page: board.Page) -> RenderableType:
         if artifact.url:
             title.append(f"  {artifact.url}", style="dim")
         artifacts.add_row(artifact.status, title, artifact.seen)
-    return Lines(facts, Line(f"\nartifacts ({len(page.artifacts)})", style="bold"), artifacts)
+    return artifacts
 
 
 def brief_block(text: board.Text, frame: int) -> RenderableType:
@@ -74,14 +77,17 @@ class WorkerScreen(Screen):
     #head { height: auto; padding: 0 1 1 1; border-bottom: solid $panel-lighten-2; }
     #page { height: 1fr; padding: 0 1; }
     #facts { height: auto; margin-top: 1; }
+    #artifacts-fold { margin-top: 1; padding: 0; border-top: none; background: transparent; }
+    #artifacts-fold.empty { display: none; }
+    #artifacts-fold > Contents { padding: 0 0 0 2; }
+    #artifacts { height: auto; }
+    #brief { height: auto; margin-top: 1; padding: 0 1; border: round $accent 50%; background: $boost; }
     #screen { height: 20; margin-top: 1; border: round $panel-lighten-2; overflow-x: auto; }
     #screen > Static { width: auto; }
     #tellbar { height: auto; margin-top: 1; }
-    #tell-label { width: auto; padding: 1 1 0 0; text-style: bold; }
-    #tell { width: 1fr; }
+    #tell-label { width: auto; padding: 0 1 0 0; text-style: bold; }
+    #tell { width: 1fr; padding: 0 1; background: $boost; }
     #told { height: auto; padding: 0 1; }
-    .title { margin-top: 1; text-style: bold; }
-    #brief { height: auto; padding: 0 1; }
     """
 
     def __init__(self, the_board: board.Board, worker_id: str):
@@ -96,19 +102,21 @@ class WorkerScreen(Screen):
         yield Static("reading...", id="head")
         with VerticalScroll(id="page"):
             yield Static("", id="facts")
+            with Collapsible(title="Artifacts", collapsed=True, id="artifacts-fold", classes="empty"):
+                yield Static("", id="artifacts")
+            yield Static("", id="brief")
             with VerticalScroll(id="screen"):
                 yield Static("", id="history")
                 yield Static("", id="visible")
             with Horizontal(id="tellbar"):
                 yield Static("Tell:", id="tell-label")
-                yield Input(placeholder="a message, then Enter: it goes to the worker as `vahtovik tell` sends it, "
-                                        "and continues its session", id="tell")
+                yield Input(placeholder="a message, then Enter: it goes as `vahtovik tell` sends it", id="tell",
+                            compact=True)
             yield Static("", id="told")
-            yield Static("Brief", classes="title")
-            yield Static("", id="brief")
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one("#brief").border_title = "Brief"
         self.query_one("#screen").border_title = "its screen, read-only"
         self.query_one("#tell", Input).focus()
         self.set_interval(PAGE_EVERY, self.read_page)
@@ -157,7 +165,12 @@ class WorkerScreen(Screen):
             return
         first = self.page is None
         self.page = page
-        self._draw("facts", page, lambda: facts_table(page))
+        self._draw("facts", page.facts, lambda: facts_table(page))
+        if self.shown.get("artifacts") != page.artifacts:
+            fold = self.query_one("#artifacts-fold", Collapsible)
+            fold.title = f"Artifacts ({len(page.artifacts)})"
+            fold.set_class(not page.artifacts, "empty")
+        self._draw("artifacts", page.artifacts, lambda: artifacts_table(page))
         self.spin()
         if first:
             self.read_screen()

@@ -138,7 +138,7 @@ def test_the_sign_swaps_at_each_read_green_while_all_is_well_and_red_when_reads_
 
 
 def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell_bar(project, monkeypatch):
-    from textual.widgets import Input
+    from textual.widgets import Collapsible, Input
 
     from vahtovik import board_page
 
@@ -164,6 +164,15 @@ def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell
             page = app.screen
             await _until(pilot, lambda: page.page is not None and "Spawned" in _text(page.query_one("#facts").content))
             assert workers.name(state.worker(order[1])) in _text(page.query_one("#head").content)
+            assert [w.id for w in page.query_one("#page").children] == [
+                "facts", "artifacts-fold", "brief", "screen", "tellbar", "told"]
+            fold = page.query_one("#artifacts-fold", Collapsible)
+            assert fold.has_class("empty")  # this worker has no artifacts: no fold
+            state.add_artifact(order[1], "a1", "p1", "src-a", "First item", "https://example.com/a1", "poller",
+                               "processed", "a1.json")
+            await _until(pilot, lambda: fold.title == "Artifacts (1)" and not fold.has_class("empty"))
+            assert fold.collapsed and "First item" in _text(page.query_one("#artifacts").content)
+            assert page.query_one("#tell", Input).size.height == 1  # one line high
             assert isinstance(app.focused, Input)  # the Tell bar
             await pilot.press(*"Check it again.", "enter")
             await _until(pilot, lambda: "→" in _text(page.query_one("#told").content))
