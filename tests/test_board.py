@@ -328,10 +328,11 @@ def test_the_session_view_is_the_window_with_its_history_or_the_end_of_the_conve
     assert not view.live and view.text.splitlines()[-1].endswith("assistant: Tested.")
     captured = []
     monkeypatch.setattr(the_board.tmux, "window", lambda worker_id: Window("@7", worker_id, 0))
-    monkeypatch.setattr(the_board.tmux, "capture", lambda target, colours=False, history=0: (
-        captured.append((target, colours, history)) or "old line\n\x1b[1m> \x1b[0mready\n\n\n"))
-    assert the_board.screen(worker) == board.SessionView(True, "old line\n\x1b[1m> \x1b[0mready")
-    assert captured == [("@7", True, board.SCREEN_HISTORY)]
+    monkeypatch.setattr(the_board.tmux, "capture", lambda target, colours=False, start=None, end=None: (
+        captured.append((target, colours, start, end))
+        or ("\nold line\n" if start is not None else "\x1b[1m> \x1b[0mready\n\n\n")))
+    assert the_board.screen(worker) == board.SessionView(True, "\x1b[1m> \x1b[0mready", "old line")
+    assert captured == [("@7", True, -board.SCREEN_HISTORY, -1), ("@7", True, None, None)]
 
 
 def test_the_files_that_context_md_names_inside_the_worker_folder(tmp_path):

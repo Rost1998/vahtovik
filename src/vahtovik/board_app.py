@@ -150,9 +150,19 @@ def column_widths(snapshot: board.Snapshot, old_shown: bool) -> dict[str, int]:
             for column, most in WIDTHS.items()}
 
 
+MOVES = [Binding("down", "app.move(1)", "next", show=False), Binding("up", "app.move(-1)", "previous", show=False)]
+
+
 class LimitsLine(Static):
+    """The top line. It has the highlight when the list opens: Enter, like `a` or a click, unfolds the accounts."""
+    can_focus = True
+    BINDINGS = [Binding("enter", "app.accounts", "each account", show=False), *MOVES]
+
     def on_click(self) -> None:
         self.app.action_accounts()
+
+    def on_focus(self) -> None:
+        self.app.focused_id = None
 
 
 class GroupTitle(Static):
@@ -170,10 +180,23 @@ class GroupTitle(Static):
 
 
 class WorkerBlock(Static):
+    """A worker in the list: the arrows move the highlight to it, and Enter or a click opens its page."""
+    can_focus = True
+    BINDINGS = [Binding("enter", "open", "open", show=False), *MOVES]
+
     def __init__(self, worker_id: str):
         super().__init__("", classes="worker")
         self.worker_id = worker_id
         self.shown: tuple | None = None  # what it shows, to redraw only when that changed
+
+    def on_focus(self) -> None:
+        self.app.focused_id = self.worker_id
+
+    def on_click(self) -> None:
+        self.action_open()
+
+    def action_open(self) -> None:
+        self.app.open_worker(self.worker_id)
 
 
 class BoardApp(App):
@@ -183,6 +206,7 @@ class BoardApp(App):
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     LimitsLine { height: auto; padding: 0 1; }
+    LimitsLine:focus, .worker:focus { background: $boost; }
     #health { height: auto; padding: 0 1; display: none; text-align: right; }
     #health.shown { display: block; }
     #accounts { height: auto; padding: 0 1 0 3; display: none; }
@@ -204,6 +228,7 @@ class BoardApp(App):
         super().__init__()
         self.cfg = cfg
         self.board = the_board or board.Board(cfg)
+        self.focused_id: str | None = None  # the worker with the highlight; None: the top line
         self.snapshot: board.Snapshot | None = None
         self.layout_key: tuple | None = None
         self.blocks: dict[str, WorkerBlock] = {}
@@ -226,6 +251,7 @@ class BoardApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one("#limits", LimitsLine).focus()
         self.set_interval(REFRESH, self.read)
         self.set_interval(SPIN, self.spin)
         self.read()
@@ -309,6 +335,7 @@ class BoardApp(App):
             widgets.append(Static("No workers.", id="empty"))
         await container.remove_children()
         await container.mount_all(widgets)
+        self.restore_focus()
 
     def _shown(self) -> list[board.Worker]:
         if self.snapshot is None:
@@ -338,6 +365,25 @@ class BoardApp(App):
 
     def action_accounts(self) -> None:
         self.query_one("#accounts", Static).toggle_class("shown")
+
+    def action_move(self, step: int) -> None:
+        """Move the highlight from the top line through the workers, in the order the list shows them."""
+        order = [self.query_one("#limits", LimitsLine), *self.blocks.values()]
+        at = order.index(self.focused) if self.focused in order else 0
+        order[max(0, min(len(order) - 1, at + step))].focus()
+
+    def restore_focus(self) -> None:
+        """Give the highlight back to the worker that had it, or to the top line."""
+        if self.screen is not self.screen_stack[0]:
+            return
+        target = self.blocks.get(self.focused_id) if self.focused_id else None
+        (target or self.query_one("#limits", LimitsLine)).focus()
+
+    def open_worker(self, worker_id: str) -> None:
+        from .board_page import WorkerScreen  # it draws with this module's functions
+
+        self.focused_id = worker_id
+        self.push_screen(WorkerScreen(self.board, worker_id))
 
     async def action_old(self) -> None:
         self.old_open = not self.old_open

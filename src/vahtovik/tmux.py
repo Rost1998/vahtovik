@@ -97,11 +97,13 @@ class Tmux:
         self._run("set-option", "-w", "-t", window_id, OPTION, worker, check=False)
         return window_id
 
-    def capture(self, target: str, colours: bool = False, history: int = 0) -> str:
-        """The text on the screen of a window or pane; with `colours`, with their escape codes; with `history`,
-        up to that many lines that scrolled off above it too. It only reads: the window does not see it."""
+    def capture(self, target: str, colours: bool = False, start: int | None = None, end: int | None = None) -> str:
+        """The text on the screen of a window or pane; with `colours`, with their escape codes. `start` and `end`
+        are lines as tmux counts them: 0 is the screen's first, -1 the last that scrolled off above it. It only
+        reads: the window does not see it."""
         return self._run("capture-pane", "-p", *(["-e"] if colours else []),
-                         *(["-S", f"-{history}"] if history else []), "-t", target, check=False).stdout
+                         *(["-S", str(start)] if start is not None else []),
+                         *(["-E", str(end)] if end is not None else []), "-t", target, check=False).stdout
 
     def send_keys(self, window_id: str, keys: list[str]) -> None:
         self._run("send-keys", "-t", window_id, *keys)

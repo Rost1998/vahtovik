@@ -135,3 +135,81 @@ def test_the_sign_swaps_at_each_read_green_while_all_is_well_and_red_when_reads_
             await pilot.press("q")
 
     asyncio.run(run())
+
+
+def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell_bar(project, monkeypatch):
+    from textual.widgets import Input
+
+    from vahtovik import board_page
+
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
+    _usage(state, "main", (*FIVE_HOUR, 25, None))
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _until(pilot, lambda: app.blocks)
+            assert isinstance(app.focused, board_app.LimitsLine)  # the top line has the highlight first
+            await pilot.press("enter")
+            assert app.query_one("#accounts").has_class("shown")
+            order = list(app.blocks)
+            await pilot.press("down")
+            assert app.focused is app.blocks[order[0]]
+            await pilot.press("down", "down", "up")
+            assert app.focused is app.blocks[order[1]]
+            await pilot.press("enter")
+            await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen))
+            page = app.screen
+            await _until(pilot, lambda: page.page is not None and "Spawned" in _text(page.query_one("#facts").content))
+            assert workers.name(state.worker(order[1])) in _text(page.query_one("#head").content)
+            assert isinstance(app.focused, Input)  # the Tell bar
+            await pilot.press(*"Check it again.", "enter")
+            await _until(pilot, lambda: "→" in _text(page.query_one("#told").content))
+            assert "it gets the message in a turn at the next run" in _text(page.query_one("#told").content)
+            assert page.query_one("#tell", Input).value == ""
+            [message] = state.rows("SELECT text, sender FROM inbox WHERE worker = ? AND text = ?", order[1],
+                                   "Check it again.")
+            assert message["sender"] == "person"
+            await pilot.press("escape")
+            await _until(pilot, lambda: not isinstance(app.screen, board_page.WorkerScreen))
+            await _until(pilot, lambda: app.focused is app.blocks.get(order[1]))
+            app.blocks[made["later"]["id"]].action_open()  # what a click does
+            await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen))
+            await pilot.press("escape")
+            await pilot.press("q")
+
+    asyncio.run(run())
+
+
+def test_the_screen_box_holds_the_history_and_stays_where_the_person_scrolled(project, monkeypatch):
+    from textual.containers import VerticalScroll
+
+    from vahtovik import board_page
+
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+    screens = iter(range(1, 1000))
+    monkeypatch.setattr(board_page, "SCREEN_EVERY", 0.1)
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        monkeypatch.setattr(app.board, "screen", lambda worker: board.SessionView(
+            True, f"\x1b[1mscreen {next(screens)}\x1b[0m", "\n".join(f"history {n}" for n in range(300))))
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _until(pilot, lambda: app.blocks)
+            app.open_worker(row["id"])
+            await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen) and app.screen.view)
+            page = app.screen
+            box = page.query_one("#screen", VerticalScroll)
+            assert "history 0" in _text(page.query_one("#history").content)
+            await _until(pilot, lambda: box.max_scroll_y > 0 and box.scroll_y >= box.max_scroll_y - 1)
+            box.scroll_to(y=0, animate=False)  # the person scrolls up to read the history
+            before = _text(page.query_one("#visible").content)
+            await _until(pilot, lambda: _text(page.query_one("#visible").content) != before)
+            assert box.scroll_y == 0  # a new screen did not move them back down
+            await pilot.press("escape", "q")
+
+    asyncio.run(run())

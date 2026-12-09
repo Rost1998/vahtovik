@@ -190,7 +190,8 @@ class Page:
 class SessionView:
     """What a worker page shows of the worker's session."""
     live: bool  # the screen of its open window, with its history; or else the end of its conversation
-    text: str  # with colour escape codes when live
+    text: str  # the screen, with colour escape codes; or the end of the conversation
+    history: str = ""  # the lines that scrolled off above the screen, with colour escape codes
 
 
 @dataclass(frozen=True)
@@ -274,8 +275,8 @@ class Board:
         one, the end of its conversation, read again only when the file changed."""
         window = self.tmux.window(worker.id)
         if window is not None:
-            lines = self.tmux.capture(window.id, colours=True, history=SCREEN_HISTORY).rstrip().split("\n")
-            return SessionView(True, "\n".join(lines))
+            history = self.tmux.capture(window.id, colours=True, start=-SCREEN_HISTORY, end=-1)
+            return SessionView(True, self.tmux.capture(window.id, colours=True).rstrip(), history.strip("\n"))
         state = State.reader(self.cfg.db_path)
         try:
             row = state.worker(worker.id)

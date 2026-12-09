@@ -1,0 +1,234 @@
+"""A worker's page in the terminal list (`vahtovik board`): a click or Enter on a worker opens it, Escape goes back.
+
+Top to bottom: the worker's three lines from the list; all that vahtovik knows about it and its artifacts; its
+session's screen, read-only, with the history above it to scroll back to; the Tell bar, which passes a message as
+`vahtovik tell` does; and the brief, an AI text of what the worker has now and how it got there.
+
+As in the list, the interface's own thread only draws: the page's data is read every PAGE_EVERY seconds and the
+screen every SCREEN_EVERY seconds, each in a thread of its own, and drawn only when it changed. The screen's
+history and its visible part are drawn apart, as the visible part changes every second while the history changes
+only when lines scroll off."""
+
+from __future__ import annotations
+
+from rich.console import Group as Lines
+from rich.console import RenderableType
+from rich.markdown import Markdown
+from rich.table import Table
+from rich.text import Text as Line
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, VerticalScroll
+from textual.screen import Screen
+from textual.widgets import Footer, Input, Static
+
+from . import board, operations
+from .board_app import SPINNER, worker_block
+from .state import State
+from .tmux import Tmux
+
+PAGE_EVERY = 2.0  # seconds between two reads of the page's data
+SCREEN_EVERY = 1.0  # seconds between two reads of the worker's screen
+
+
+def facts_table(page: board.Page) -> RenderableType:
+    """All that vahtovik knows about the worker, then its artifacts, the newest first."""
+    facts = Table.grid(padding=(0, 2))
+    facts.add_column(style="dim", no_wrap=True)
+    facts.add_column(ratio=1)
+    for fact in page.facts:
+        facts.add_row(fact.label, fact.text)
+    if not page.artifacts:
+        return facts
+    artifacts = Table.grid(padding=(0, 2))
+    artifacts.add_column(style="dim", no_wrap=True)
+    artifacts.add_column(ratio=1)
+    artifacts.add_column(style="dim", no_wrap=True)
+    for artifact in page.artifacts:
+        title = Line(artifact.title)
+        if artifact.url:
+            title.append(f"  {artifact.url}", style="dim")
+        artifacts.add_row(artifact.status, title, artifact.seen)
+    return Lines(facts, Line(f"\nartifacts ({len(page.artifacts)})", style="bold"), artifacts)
+
+
+def brief_block(text: board.Text, frame: int) -> RenderableType:
+    """The brief, with how old it is; or that it is being written, waits for its turn, or could not be written."""
+    note = {"running": f"{SPINNER[frame % len(SPINNER)]} writing the brief...", "queued": "· the brief waits for its turn",
+            "failed": f"no brief: {text.why}"}.get(text.progress, "")
+    if text.at:
+        note = f"written {board.ago(text.at)}" + (f" · {note}" if note else "")
+    parts: list[RenderableType] = [Line(note, style="dim")] if note else []
+    if text.text:
+        parts.insert(0, Markdown(text.text))
+    elif not note:
+        parts.append(Line("no brief yet", style="dim"))
+    return Lines(*parts)
+
+
+class WorkerScreen(Screen):
+    """The page of one worker."""
+
+    BINDINGS = [Binding("escape", "back", "back to the list")]
+    CSS = """
+    #head { height: auto; padding: 0 1 1 1; border-bottom: solid $panel-lighten-2; }
+    #page { height: 1fr; padding: 0 1; }
+    #facts { height: auto; margin-top: 1; }
+    #screen { height: 20; margin-top: 1; border: round $panel-lighten-2; overflow-x: auto; }
+    #screen > Static { width: auto; }
+    #tellbar { height: auto; margin-top: 1; }
+    #tell-label { width: auto; padding: 1 1 0 0; text-style: bold; }
+    #tell { width: 1fr; }
+    #told { height: auto; padding: 0 1; }
+    .title { margin-top: 1; text-style: bold; }
+    #brief { height: auto; padding: 0 1; }
+    """
+
+    def __init__(self, the_board: board.Board, worker_id: str):
+        super().__init__()
+        self.board, self.worker_id = the_board, worker_id
+        self.page: board.Page | None = None
+        self.view: board.SessionView | None = None
+        self.reading = {"page": False, "screen": False}
+        self.shown: dict[str, object] = {}  # what each part shows, to draw it again only when that changed
+
+    def compose(self) -> ComposeResult:
+        yield Static("reading...", id="head")
+        with VerticalScroll(id="page"):
+            yield Static("", id="facts")
+            with VerticalScroll(id="screen"):
+                yield Static("", id="history")
+                yield Static("", id="visible")
+            with Horizontal(id="tellbar"):
+                yield Static("Tell:", id="tell-label")
+                yield Input(placeholder="a message, then Enter: it goes to the worker as `vahtovik tell` sends it, "
+                                        "and continues its session", id="tell")
+            yield Static("", id="told")
+            yield Static("Brief", classes="title")
+            yield Static("", id="brief")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#screen").border_title = "its screen, read-only"
+        self.query_one("#tell", Input).focus()
+        self.set_interval(PAGE_EVERY, self.read_page)
+        self.set_interval(SCREEN_EVERY, self.read_screen)
+        self.set_interval(0.15, self.spin)
+        self.read_page()
+
+    # reading, in threads of their own
+
+    def read_page(self) -> None:
+        if not self.reading["page"]:
+            self.reading["page"] = True
+            self.run_worker(self._read_page, thread=True, group="page", exit_on_error=False)
+
+    def _read_page(self) -> None:
+        try:
+            page = self.board.page(self.worker_id)
+            if page is not None:
+                self.board.ask_brief(page.worker)
+            self.app.call_from_thread(self.show_page, page)
+        finally:
+            self.reading["page"] = False
+
+    def read_screen(self) -> None:
+        if self.page is not None and not self.reading["screen"]:
+            self.reading["screen"] = True
+            self.run_worker(self._read_screen, thread=True, group="screen", exit_on_error=False)
+
+    def _read_screen(self) -> None:
+        try:
+            view = self.board.screen(self.page.worker)
+            if view == self.view:
+                return
+            history = Line.from_ansi(view.history, no_wrap=True) if view.history else None
+            text = Line.from_ansi(view.text, no_wrap=True) if view.live else Line(
+                view.text or "(no conversation yet)", style="dim", no_wrap=True)
+            self.app.call_from_thread(self.show_screen, view, history, text)
+        finally:
+            self.reading["screen"] = False
+
+    # drawing
+
+    def show_page(self, page: board.Page | None) -> None:
+        if page is None:
+            self.query_one("#head", Static).update(Line("This worker is gone.", style="bold"))
+            return
+        first = self.page is None
+        self.page = page
+        self._draw("facts", page, lambda: facts_table(page))
+        self.spin()
+        if first:
+            self.read_screen()
+
+    def show_screen(self, view: board.SessionView, history: Line | None, text: Line) -> None:
+        box = self.query_one("#screen", VerticalScroll)
+        at_end = self.view is None or box.scroll_y >= box.max_scroll_y - 1
+        if self.view is None or view.live != self.view.live:
+            box.border_title = ("its screen, read-only · scroll up for its history" if view.live
+                                else "no open window: its session does not run now · the end of its conversation")
+        if self.view is None or view.history != self.view.history:
+            self.query_one("#history", Static).update(history or "")
+        self.query_one("#visible", Static).update(text)
+        self.view = view
+        if at_end:
+            self.call_after_refresh(box.scroll_end, animate=False)
+
+    def spin(self) -> None:
+        """The head and the brief, with their marks turning while their AI texts are being written."""
+        if self.page is None:
+            return
+        worker, frame = self.page.worker, self.app.frame
+        description, currently = self.board.description(worker), self.board.currently(worker)
+        moving = "running" in (description.progress, currently.progress)
+        widths = {"name": len(worker.name), "role": len(worker.role), "when": len(worker.when)}
+        age = board.ago(currently.at) if currently.at else ""
+        self._draw("head", (worker, description, currently, age, frame if moving else None),
+                   lambda: worker_block(worker, description, currently, widths, frame))
+        brief = self.board.brief(worker)
+        self._draw("brief", (brief, board.ago(brief.at) if brief.at else "",
+                             frame if brief.progress == "running" else None),
+                   lambda: brief_block(brief, frame))
+
+    def _draw(self, part: str, what: object, render) -> None:
+        if self.shown.get(part) != what:
+            self.shown[part] = what
+            self.query_one(f"#{part}", Static).update(render())
+
+    # telling
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        message = event.value.strip()
+        if not message:
+            return
+        event.input.disabled = True
+        self.query_one("#told", Static).update(Line("sending...", style="dim"))
+        self.run_worker(lambda: self._tell(message), thread=True, group="tell", exit_on_error=False)
+
+    def _tell(self, message: str) -> None:
+        cfg = self.board.cfg
+        try:
+            state = State(cfg.db_path)
+            try:
+                lines, ok = operations.tell(cfg, state, Tmux(cfg), [self.worker_id], message), True
+            finally:
+                state.close()
+        except Exception as exc:  # noqa: BLE001 - it shows under the bar
+            lines, ok = [f"could not tell: {exc}"], False
+        self.app.call_from_thread(self.told, lines, ok)
+
+    def told(self, lines: list[str], ok: bool) -> None:
+        shown = Line()
+        for line in lines:
+            shown.append(f"→ {line.split(': ', 1)[-1]}\n", style="#3fb950" if ok else "bold #e5534b")
+        self.query_one("#told", Static).update(shown)
+        tell = self.query_one("#tell", Input)
+        tell.disabled = False
+        if ok:
+            tell.value = ""
+        tell.focus()
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+        self.app.call_later(self.app.restore_focus)
