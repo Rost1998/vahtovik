@@ -109,3 +109,19 @@ def test_after_close_no_text_starts(project):
     texts = summaries.Summaries(cfg, "notes", summaries.Pool(1, "test"))
     texts.close()
     assert not texts.ask("w1", "k", lambda: ("One.", None, summaries.RETRY))
+
+
+def test_the_oldest_wait_is_of_the_text_that_waits_longest_for_its_turn(project):
+    cfg, _state, _claude = project.load()
+    texts = summaries.Summaries(cfg, "notes", summaries.Pool(1, "test"))
+    gate = threading.Event()
+    assert texts.oldest_wait() is None
+    texts.ask("w1", "k", lambda: (gate.wait(5), ("One.", None, summaries.RETRY))[1])
+    _until(lambda: texts.progress("w1")[0] == "running")
+    assert texts.oldest_wait() is None  # being written: it waits no more
+    texts.ask("w2", "k", lambda: ("Two.", None, summaries.RETRY))
+    time.sleep(0.05)
+    assert texts.oldest_wait() >= 0.05
+    gate.set()
+    texts.wait()
+    assert texts.oldest_wait() is None

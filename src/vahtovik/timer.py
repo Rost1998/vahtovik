@@ -34,6 +34,29 @@ def on_calendar(every: timedelta) -> str:
     raise TimerError("the timer period must divide an hour or a day, for example 1m, 5m, 15m, 30m, 1h, 6h or 1d")
 
 
+def period(cfg: Config) -> timedelta | None:
+    """How often the timer of `install-timer` starts a run in this folder, from its unit files; None without one."""
+    folder = unit_dir()
+    try:
+        service = (folder / f"{UNIT}.service").read_text()
+        timer = (folder / f"{UNIT}.timer").read_text()
+    except OSError:
+        return None
+    workdir = next((line.split("=", 1)[1].replace("%%", "%") for line in service.splitlines()
+                    if line.startswith("WorkingDirectory=")), None)
+    calendar = next((line.split("=", 1)[1].strip() for line in timer.splitlines()
+                     if line.startswith("OnCalendar=")), "")
+    if workdir is None or Path(workdir).resolve() != cfg.root.resolve():
+        return None
+    if calendar == "daily":
+        return timedelta(days=1)
+    for prefix, suffix, unit in (("*:0/", "", "minutes"), ("0/", ":00", "hours")):
+        number = calendar.removeprefix(prefix).removesuffix(suffix)
+        if calendar.startswith(prefix) and number.isdigit():
+            return timedelta(**{unit: int(number)})
+    return None
+
+
 def _escape(value: str) -> str:
     return value.replace("%", "%%")  # % starts a specifier in unit files
 

@@ -65,5 +65,11 @@ def update(state: State, claude: Claude) -> None:
             state.add_cost_points(session_id, [(_file_time(row["file_mtime"]), row["cost_usd"])])
 
 
+def spent(state: State, since: str | None = None) -> float:
+    """What all sessions cost since a time, or in all: the worker sessions and the others, monitoring, input,
+    watchdog and short texts. The `all` row of `vahtovik status`."""
+    return sum(state.worker_costs(since).values()) + sum(state.stage_costs(since).values())
+
+
 def _file_time(mtime: float | None) -> str:
     return utc_iso(datetime.fromtimestamp(mtime, timezone.utc)) if mtime else utc_iso()

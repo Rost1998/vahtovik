@@ -1,11 +1,12 @@
 import json
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 from test_gui import FABLE, FIVE_HOUR, WEEKLY, _usage, _workers
 
-from vahtovik import accounts, board, context_file, summaries, workers
+from vahtovik import accounts, board, context_file, summaries, timer, workers
 from vahtovik.util import utc_iso
 
 
@@ -230,3 +231,45 @@ def test_short_times():
         ["1m", "1m", "45m", "1h", "2h 15m", "1d", "1d 3h"]
     assert [board.ago(100 - s, 100) for s in (0, 12, 125, 7300, 200000)] == \
         ["0 s ago", "12 s ago", "2 min ago", "2 h ago", "2 d ago"]
+
+
+def test_the_dollars_spent_in_24_hours_and_30_days(project):
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    now = datetime.now(timezone.utc)
+    state.execute("INSERT INTO session_costs (session_id, worker, cost_usd) VALUES ('s1', ?, 3.5)", row["id"])
+    for days, total in ((40, 2.0), (5, 3.0), (0.04, 3.5)):  # a worker session's running total
+        state.execute("INSERT INTO cost_points (session_id, total_usd, at) VALUES ('s1', ?, ?)", total,
+                      utc_iso(now - timedelta(days=days)))
+    for stage, days, cost in (("digest", 0, 0.5), ("monitor", 10, 1.0), ("watchdog", 40, 7.0)):
+        state.execute("INSERT INTO sessions (stage, started_at, cost_usd, ok) VALUES (?, ?, ?, 1)", stage,
+                      utc_iso(now - timedelta(days=days)), cost)
+    assert board.Board(cfg).snapshot().spent == (1.0, 3.0)  # 0.5 + 0.5; 1.5 + 0.5 + 1.0
+
+
+def test_the_last_run_is_the_time_of_the_run_lock(project):
+    cfg, state, _claude = project.load()
+    the_board = board.Board(cfg)
+    (cfg.data_dir / board.RUN_LOCK).unlink(missing_ok=True)
+    assert the_board.snapshot().last_run is None
+    (cfg.data_dir / board.RUN_LOCK).write_text("20261209-153151 1765290711\n")
+    os.utime(cfg.data_dir / board.RUN_LOCK, (1765290711, 1765290711))
+    snapshot = the_board.snapshot()
+    assert snapshot.last_run == 1765290711 and snapshot.run_period == board.DEFAULT_PERIOD
+
+
+def test_the_run_period_comes_from_the_timer_of_this_folder(project, monkeypatch, tmp_path):
+    cfg, _state, _claude = project.load()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    assert timer.period(cfg) is None
+    folder = timer.unit_dir()
+    folder.mkdir(parents=True)
+    for every, expected in (("5m", timedelta(minutes=5)), ("6h", timedelta(hours=6)), ("1d", timedelta(days=1))):
+        (folder / "vahtovik.service").write_text(timer.service_text(cfg, "/usr/bin/uv", "/usr/bin"))
+        (folder / "vahtovik.timer").write_text(timer.timer_text(every, timer.on_calendar(timer.parse_interval(every))))
+        assert timer.period(cfg) == expected
+    other = tmp_path / "other"
+    other.mkdir()
+    (folder / "vahtovik.service").write_text(timer.service_text(
+        type("Other", (), {"root": other})(), "/usr/bin/uv", "/usr/bin"))
+    assert timer.period(cfg) is None  # the timer runs another installation

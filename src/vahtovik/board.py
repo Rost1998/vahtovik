@@ -21,17 +21,19 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import accounts, context_file, operations, summaries, usage_limits, watchdog, worker_status, workers
+from . import (accounts, context_file, costs, operations, summaries, timer, usage_limits, watchdog, worker_status,
+               workers)
 from .claude_session import Claude
 from .config import Config
 from .state import State
-from .util import render
+from .util import render, utc_iso
 
 GROUPS = [  # the groups of the list, top to bottom; a status that is in none goes to the first
     ("needs a person", ("waiting", "maintenance", "failed")),
@@ -46,7 +48,11 @@ AT_ONCE = 3  # AI sessions at once
 TAIL_ENTRIES = 30  # conversation entries a doing-now session gets
 SUMMARY_SHOWN = 30_000  # characters of the Summary a description session gets
 ARTIFACTS_SHOWN = 30
+SPENT = (timedelta(days=1), timedelta(days=30))  # the periods of the dollars spent on the top line
+RUN_LOCK = ".run.lock"  # in the data folder: every run writes it at its start (cli.cmd_run)
 SUMMARY_PLACEHOLDER = "_Not processed yet._"  # what context.md's Summary says before a worker writes it
+DEFAULT_PERIOD = timedelta(minutes=1)  # the run timer's period when no timer of `install-timer` is found
+PERIOD_EVERY = 60.0  # seconds between two looks at the timer's unit files
 STEP = re.compile(r"^(\d\d:\d\d:\d\d )?((user|assistant): )?")
 
 DESCRIPTION_SYSTEM = """You write the description of a worker of vahtovik, an orchestrator of AI workers, for a \
@@ -122,6 +128,10 @@ class Snapshot:
     at: datetime
     limits: Limits | None
     groups: tuple[Group, ...]
+    spent: tuple[float, float] = (0.0, 0.0)  # dollars, all sessions: in the last 24 hours, in the last 30 days
+    last_run: float | None = None  # time.time() when the last vahtovik run started; None: no run yet
+    run_period: timedelta = DEFAULT_PERIOD  # how often the timer starts a run
+    load: float | None = None  # the 1-minute load average per processor
 
 
 @dataclass(frozen=True)
@@ -143,6 +153,7 @@ class Board:
         self.descriptions = summaries.Summaries(cfg, "descriptions", self.pool)
         self.now = summaries.Summaries(cfg, "now", self.pool)
         self.files: dict[str, Path] = {}  # session id -> its conversation file, once found
+        self.period: tuple[float, timedelta] | None = None  # (time.monotonic() of the look, the timer's period)
         self.steps: dict[str, tuple[tuple[int, int], str]] = {}  # worker id -> (seen, the last step of its file)
 
     def snapshot(self) -> Snapshot:
@@ -169,7 +180,27 @@ class Board:
         old = [r for r in rows if group_of(r) == OLD]
         if old:
             groups.append(Group(OLD, tuple(self._worker(state, r, ended, now, False) for r in old), old=True))
-        return Snapshot(now, limits(self.cfg, state, now), tuple(groups))
+        spent = tuple(costs.spent(state, utc_iso(now - span)) for span in SPENT)
+        return Snapshot(now, limits(self.cfg, state, now), tuple(groups), spent, self._last_run(),
+                        self._run_period(), _load())
+
+    def _last_run(self) -> float | None:
+        """When the last run started: every run writes the run lock file at its start, also one that finds
+        nothing to do."""
+        try:
+            return (self.cfg.data_dir / RUN_LOCK).stat().st_mtime
+        except OSError:
+            return None
+
+    def _run_period(self) -> timedelta:
+        if self.period is None or time.monotonic() - self.period[0] > PERIOD_EVERY:
+            self.period = (time.monotonic(), timer.period(self.cfg) or DEFAULT_PERIOD)
+        return self.period[1]
+
+    def oldest_wait(self) -> float | None:
+        """How many seconds the AI text that has waited longest for its turn has waited; None when none waits."""
+        waits = [w for w in (self.descriptions.oldest_wait(), self.now.oldest_wait()) if w is not None]
+        return max(waits) if waits else None
 
     def _worker(self, state: State, row, ended: set[str], now: datetime, current: bool) -> Worker:
         status, reason = row["status"], " ".join((row["status_reason"] or "").split())
@@ -273,6 +304,13 @@ class Board:
         """Start no more sessions, and drop the ones that wait for their turn."""
         self.descriptions.close()
         self.now.close()
+
+
+def _load() -> float | None:
+    try:
+        return os.getloadavg()[0] / (os.cpu_count() or 1)
+    except OSError:
+        return None
 
 
 def _description_key(worker: Worker) -> str:

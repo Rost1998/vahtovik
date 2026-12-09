@@ -94,6 +94,7 @@ class Summaries:
         self.last: dict[str, Summary | None] = {}  # worker id -> its newest text; loaded from its file at first use
         self.running: set[str] = set()  # waiting for their turn in the pool, or being written
         self.started: set[str] = set()  # being written now
+        self.queued_at: dict[str, float] = {}  # worker id -> time.monotonic() when its text was queued
         self.failed: dict[str, tuple[float, str]] = {}  # worker id -> (time.monotonic() to try again after, why)
         self.lock = threading.Lock()
         self.closed = False
@@ -116,6 +117,7 @@ class Summaries:
                      and not (summary and time.time() - summary.at < again.total_seconds()))
             if start:
                 self.running.add(worker)
+                self.queued_at[worker] = time.monotonic()
                 self.failed.pop(worker, None)
         if start:
             self.pool.submit(lambda: self._run(worker, of, write), priority)
@@ -131,6 +133,13 @@ class Summaries:
             failure = self.failed.get(worker)
             return ("failed", failure[1]) if failure else ("", None)
 
+    def oldest_wait(self) -> float | None:
+        """How many seconds the text that has waited longest in the queue has waited; None when none waits."""
+        with self.lock:
+            if self.closed or not self.queued_at:
+                return None
+            return time.monotonic() - min(self.queued_at.values())
+
     def _summary(self, worker: str) -> Summary | None:
         if worker not in self.last:
             try:
@@ -143,6 +152,7 @@ class Summaries:
     def _run(self, worker: str, of: str, write: Callable[[], Written]) -> None:
         with self.lock:
             self.started.add(worker)
+            self.queued_at.pop(worker, None)
         try:
             text, error, retry = write()
         except Exception as exc:  # noqa: BLE001 - it shows, and is tried again later
