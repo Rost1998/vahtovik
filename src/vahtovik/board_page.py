@@ -7,7 +7,8 @@ above it to scroll back to; and the Tell bar, which passes a message as `vahtovi
 As in the list, the interface's own thread only draws: the page's data is read every PAGE_EVERY seconds and the
 screen every SCREEN_EVERY seconds, each in a thread of its own, and drawn only when it changed. The screen's
 history and its visible part are drawn apart, as the visible part changes every second while the history changes
-only when lines scroll off."""
+only when lines scroll off; and the history is drawn in pieces of PIECE lines, so that new lines draw only the last
+piece again, however long the history is."""
 
 from __future__ import annotations
 
@@ -29,6 +30,15 @@ from .tmux import Tmux
 
 PAGE_EVERY = 2.0  # seconds between two reads of the page's data
 SCREEN_EVERY = 1.0  # seconds between two reads of the worker's screen
+PIECE = 500  # lines of the screen's history drawn as one piece: new lines draw only the last piece again
+
+
+def pieces(lines: tuple[str, ...], start: int) -> dict[int, str]:
+    """The history in pieces of PIECE lines, by number: the line numbered n is in piece n // PIECE."""
+    if not lines:
+        return {}
+    return {number: "\n".join(lines[max(0, number * PIECE - start):(number + 1) * PIECE - start])
+            for number in range(start // PIECE, (start + len(lines) - 1) // PIECE + 1)}
 
 
 def facts_table(page: board.Page) -> RenderableType:
@@ -97,6 +107,8 @@ class WorkerScreen(Screen):
         self.view: board.SessionView | None = None
         self.reading = {"page": False, "screen": False}
         self.shown: dict[str, object] = {}  # what each part shows, to draw it again only when that changed
+        self.parsed: dict[int, tuple[str, Line]] = {}  # the history's pieces, read in the screen's thread
+        self.pieces: dict[int, tuple[str, Static]] = {}  # the history's pieces drawn: number -> (text, widget)
 
     def compose(self) -> ComposeResult:
         yield Static("reading...", id="head")
@@ -106,7 +118,6 @@ class WorkerScreen(Screen):
                 yield Static("", id="artifacts")
             yield Static("", id="brief")
             with VerticalScroll(id="screen"):
-                yield Static("", id="history")
                 yield Static("", id="visible")
             with Horizontal(id="tellbar"):
                 yield Static("Tell:", id="tell-label")
@@ -150,10 +161,13 @@ class WorkerScreen(Screen):
             view = self.board.screen(self.page.worker)
             if view == self.view:
                 return
-            history = Line.from_ansi(view.history, no_wrap=True) if view.history else None
+            known = self.parsed
+            self.parsed = {number: known[number] if number in known and known[number][0] == text
+                           else (text, Line.from_ansi(text, no_wrap=True))
+                           for number, text in pieces(view.history, view.start).items()}
             text = Line.from_ansi(view.text, no_wrap=True) if view.live else Line(
                 view.text or "(no conversation yet)", style="dim", no_wrap=True)
-            self.app.call_from_thread(self.show_screen, view, history, text)
+            self.app.call_from_thread(self.show_screen, view, self.parsed, text)
         finally:
             self.reading["screen"] = False
 
@@ -175,18 +189,39 @@ class WorkerScreen(Screen):
         if first:
             self.read_screen()
 
-    def show_screen(self, view: board.SessionView, history: Line | None, text: Line) -> None:
+    def show_screen(self, view: board.SessionView, parsed: dict[int, tuple[str, Line]], text: Line) -> None:
         box = self.query_one("#screen", VerticalScroll)
         at_end = self.view is None or box.scroll_y >= box.max_scroll_y - 1
         if self.view is None or view.live != self.view.live:
             box.border_title = ("its screen, read-only · scroll up for its history" if view.live
                                 else "no open window: its session does not run now · the end of its conversation")
-        if self.view is None or view.history != self.view.history:
-            self.query_one("#history", Static).update(history or "")
+        self._draw_history(box, parsed, at_end)
         self.query_one("#visible", Static).update(text)
         self.view = view
         if at_end:
             self.call_after_refresh(box.scroll_end, animate=False)
+
+    def _draw_history(self, box: VerticalScroll, parsed: dict[int, tuple[str, Line]], at_end: bool) -> None:
+        """Draw the pieces of the history that changed, add the new ones, and take away the ones that tmux
+        dropped; when those were above the place the person scrolled to, keep that place."""
+        gone = [number for number in self.pieces if number not in parsed]
+        first = min(parsed, default=None)
+        above = sum(self.pieces[number][0].count("\n") + 1 for number in gone if first is not None and number < first)
+        for number in gone:
+            self.pieces.pop(number)[1].remove()
+        for number in sorted(parsed):
+            text, line = parsed[number]
+            shown = self.pieces.get(number)
+            if shown is None:
+                later = [other for other in self.pieces if other > number]
+                widget = Static(line, classes="piece")
+                box.mount(widget, before=self.pieces[min(later)][1] if later else self.query_one("#visible"))
+                self.pieces[number] = (text, widget)
+            elif shown[0] != text:
+                shown[1].update(line)
+                self.pieces[number] = (text, shown[1])
+        if above and not at_end:
+            self.call_after_refresh(lambda: box.scroll_to(y=max(0, box.scroll_y - above), animate=False))
 
     def spin(self) -> None:
         """The head and the brief, with their marks turning while their AI texts are being written."""

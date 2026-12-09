@@ -13,6 +13,7 @@ from pathlib import Path
 from .config import Config
 
 OPTION = "@vahtovik"  # window option that names the worker: its id
+HISTORY = 20_000  # lines that scroll off above a window's screen and that tmux keeps, in each new window
 
 
 class TmuxError(Exception):
@@ -91,19 +92,32 @@ class Tmux:
     def new_window(self, worker: str, title: str, command: list[str], cwd: Path) -> str:
         """A window for the worker with this id; `title` is the window's name, such as <role>/<key>."""
         self.ensure_session()
+        # tmux gives a window the session's history limit when it creates the window
+        self._run("set-option", "-t", f"={self.session}:", "history-limit", str(HISTORY), check=False)
         window_id = self._run("new-window", "-d", "-t", f"={self.session}:", "-n", title, "-c", str(cwd),
                               "-e", f"VAHTOVIK_HOME={self.cfg.root}", "-P", "-F", "#{window_id}",
                               "--", *command).stdout.strip()
         self._run("set-option", "-w", "-t", window_id, OPTION, worker, check=False)
         return window_id
 
-    def capture(self, target: str, colours: bool = False, start: int | None = None, end: int | None = None) -> str:
+    def capture(self, target: str, colours: bool = False, start: int | str | None = None,
+                end: int | None = None) -> str:
         """The text on the screen of a window or pane; with `colours`, with their escape codes. `start` and `end`
-        are lines as tmux counts them: 0 is the screen's first, -1 the last that scrolled off above it. It only
-        reads: the window does not see it."""
+        are lines as tmux counts them: 0 is the screen's first, -1 the last that scrolled off above it, and a
+        `start` of "-" the first line of the history. It only reads: the window does not see it."""
         return self._run("capture-pane", "-p", *(["-e"] if colours else []),
                          *(["-S", str(start)] if start is not None else []),
                          *(["-E", str(end)] if end is not None else []), "-t", target, check=False).stdout
+
+    def history(self, target: str) -> tuple[int, int] | None:
+        """How many lines scrolled off above the screen of a window or pane and are kept, and how many it keeps at
+        most; None when tmux cannot tell, as for a window that closed."""
+        shown = self._run("display-message", "-p", "-t", target, "#{history_size} #{history_limit}", check=False)
+        try:
+            size, limit = (int(number) for number in shown.stdout.split())
+        except ValueError:
+            return None
+        return size, limit
 
     def send_keys(self, window_id: str, keys: list[str]) -> None:
         self._run("send-keys", "-t", window_id, *keys)

@@ -206,19 +206,61 @@ def test_the_screen_box_holds_the_history_and_stays_where_the_person_scrolled(pr
     async def run():
         app = board_app.BoardApp(cfg)
         monkeypatch.setattr(app.board, "screen", lambda worker: board.SessionView(
-            True, f"\x1b[1mscreen {next(screens)}\x1b[0m", "\n".join(f"history {n}" for n in range(300))))
+            True, f"\x1b[1mscreen {next(screens)}\x1b[0m", tuple(f"history {n}" for n in range(300))))
         async with app.run_test(size=(140, 50)) as pilot:
             await _until(pilot, lambda: app.blocks)
             app.open_worker(row["id"])
             await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen) and app.screen.view)
             page = app.screen
             box = page.query_one("#screen", VerticalScroll)
-            assert "history 0" in _text(page.query_one("#history").content)
+            assert "history 0" in _text(page.query_one(".piece").content)
             await _until(pilot, lambda: box.max_scroll_y > 0 and box.scroll_y >= box.max_scroll_y - 1)
             box.scroll_to(y=0, animate=False)  # the person scrolls up to read the history
             before = _text(page.query_one("#visible").content)
             await _until(pilot, lambda: _text(page.query_one("#visible").content) != before)
             assert box.scroll_y == 0  # a new screen did not move them back down
+            await pilot.press("escape", "q")
+
+    asyncio.run(run())
+
+
+def test_the_history_is_drawn_in_pieces_and_only_the_pieces_that_changed_again(project, monkeypatch):
+    from textual.containers import VerticalScroll
+
+    from vahtovik import board_page
+
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+    monkeypatch.setattr(board_page, "SCREEN_EVERY", 0.1)
+    monkeypatch.setattr(board_page, "PIECE", 10)
+    views = {"now": board.SessionView(True, "screen", tuple(f"history {n}" for n in range(65)), 0)}
+
+    def firsts(page) -> list[str]:
+        return [_text(piece.content).splitlines()[0] for piece in page.query(".piece")]
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        monkeypatch.setattr(app.board, "screen", lambda worker: views["now"])
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _until(pilot, lambda: app.blocks)
+            app.open_worker(row["id"])
+            await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen) and app.screen.view)
+            page = app.screen
+            before = dict(page.pieces)
+            assert firsts(page) == [f"history {n}" for n in range(0, 65, 10)]
+            views["now"] = board.SessionView(True, "screen", tuple(f"history {n}" for n in range(68)), 0)
+            await _until(pilot, lambda: page.pieces[6][0].endswith("history 67"))
+            assert page.pieces[6][1] is before[6][1]  # the same widget, drawn again
+            assert all(page.pieces[n] == before[n] for n in range(6))  # the others were not drawn again
+            box = page.query_one("#screen", VerticalScroll)
+            box.scroll_to(y=15, animate=False)  # the person reads the history
+            await pilot.pause()
+            views["now"] = board.SessionView(True, "screen", tuple(f"history {n}" for n in range(10, 70)), 10)
+            await _until(pilot, lambda: 0 not in page.pieces and box.scroll_y == 5)  # tmux dropped 10 lines
+            assert firsts(page) == [f"history {n}" for n in range(10, 70, 10)]
+            views["now"] = board.SessionView(True, "screen", tuple(f"new {n}" for n in range(30)), 0)  # read again
+            await _until(pilot, lambda: firsts(page) == ["new 0", "new 10", "new 20"])
             await pilot.press("escape", "q")
 
     asyncio.run(run())

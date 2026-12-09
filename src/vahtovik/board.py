@@ -67,7 +67,9 @@ BRIEF_CONTEXT = 80_000  # characters of context.md a brief session gets: the top
 BRIEF_FILES, BRIEF_FILE = 10, 20_000  # files that context.md names, and characters of each, a brief session gets
 BRIEF_SHOWN = 3000  # characters of a brief kept
 PATH_WORD = re.compile(r"[^\s`'\"()\[\]<>|,;]+")  # a word that may be a path
-SCREEN_HISTORY = 2000  # lines of a worker window's tmux history that its page shows above the screen
+JOIN = 3  # lines of a window's history, read before, that the lines that scrolled off since must join onto
+RACE = 200  # lines that may scroll off between the read of a window's history size and the read of its new lines
+ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")  # a colour code, or a link
 CONVERSATION_SHOWN = 200  # conversation entries a worker page shows when the worker has no open window
 STEP = re.compile(r"^(\d\d:\d\d:\d\d )?((user|assistant): )?")
 
@@ -191,7 +193,16 @@ class SessionView:
     """What a worker page shows of the worker's session."""
     live: bool  # the screen of its open window, with its history; or else the end of its conversation
     text: str  # the screen, with colour escape codes; or the end of the conversation
-    history: str = ""  # the lines that scrolled off above the screen, with colour escape codes
+    history: tuple[str, ...] = ()  # the lines that scrolled off above the screen, with colour escape codes
+    start: int = 0  # the number of the first of them: it grows by the lines that tmux dropped since the first read
+
+
+@dataclass(frozen=True)
+class History:
+    """What the list has read of a window's history."""
+    window: str  # the tmux window's id
+    lines: tuple[str, ...]
+    start: int
 
 
 @dataclass(frozen=True)
@@ -218,6 +229,7 @@ class Board:
         self.tmux = Tmux(cfg)
         self.extensions = gui.Extensions(cfg)
         self.tails: dict[str, tuple[tuple[int, int], str]] = {}  # worker id -> (seen, the end of its conversation)
+        self.histories: dict[str, History] = {}  # worker id -> what was read of its window's history
         self.steps: dict[str, tuple[tuple[int, int], str]] = {}  # worker id -> (seen, the last step of its file)
 
     def snapshot(self) -> Snapshot:
@@ -275,8 +287,9 @@ class Board:
         one, the end of its conversation, read again only when the file changed."""
         window = self.tmux.window(worker.id)
         if window is not None:
-            history = self.tmux.capture(window.id, colours=True, start=-SCREEN_HISTORY, end=-1)
-            return SessionView(True, self.tmux.capture(window.id, colours=True).rstrip(), history.strip("\n"))
+            history = self._history(worker.id, window.id)
+            return SessionView(True, self.tmux.capture(window.id, colours=True).rstrip(), history.lines, history.start)
+        self.histories.pop(worker.id, None)
         state = State.reader(self.cfg.db_path)
         try:
             row = state.worker(worker.id)
@@ -295,6 +308,47 @@ class Board:
             tail = watchdog.conversation_tail(path, CONVERSATION_SHOWN, 1000, lines_read=CONVERSATION_SHOWN * 5)
             known = self.tails[worker.id] = (seen, tail)
         return SessionView(False, known[1])
+
+    def _history(self, worker_id: str, window_id: str) -> History:
+        """The lines that scrolled off above the window's screen. Only the lines that scrolled off since the last
+        read are read, and they must join onto the lines read before; when they do not, as after the history was
+        cleared, all are read again. When the history is full, tmux drops its oldest tenth at once: then the
+        history keeps more than all but a tenth of its limit."""
+        known = self.histories.get(worker_id)
+        known = known if known and known.window == window_id else None
+        sizes = self.tmux.history(window_id)
+        if sizes is None:  # the window closed meanwhile
+            return known or History(window_id, (), 0)
+        size, limit = sizes
+        if known and size == len(known.lines):
+            return known
+        if known:
+            tenth = max(1, limit // 10)
+            for dropped in [0] * (size > len(known.lines)) + [tenth] * (size > limit - tenth):
+                found = self._joined(worker_id, known, size, dropped, min(RACE, tenth - 1))
+                if found:
+                    return found
+        lines = _lines(self.tmux.capture(window_id, colours=True, start="-", end=-1)) if size else []
+        found = self.histories[worker_id] = History(window_id, tuple(lines), 0)
+        return found
+
+    def _joined(self, worker_id: str, known: History, size: int, dropped: int, race: int) -> History | None:
+        """The history, if tmux dropped the oldest `dropped` of the lines read before and the others scrolled off
+        since; None when they do not join onto the lines read before. Up to `race` more lines may have scrolled off
+        between the read of the history's size and this one."""
+        kept = known.lines[dropped:]
+        new, join = size - len(kept), min(JOIN, len(kept))
+        if new < 0 or not join:
+            return None
+        read = _lines(self.tmux.capture(known.window, colours=True, start=-(new + join + race), end=-1))
+        plains, onto = list(map(plain, read)), list(map(plain, kept[-join:]))
+        expected = len(read) - new - join  # where the lines read before end, when no more scrolled off
+        for at in range(expected, max(-1, expected - race - 1), -1):
+            if plains[at:at + join] == onto:
+                found = self.histories[worker_id] = History(known.window, kept + tuple(read[at + join:]),
+                                                             known.start + dropped)
+                return found
+        return None
 
     def _last_run(self) -> float | None:
         """When the last run started: every run writes the run lock file at its start, also one that finds
@@ -489,6 +543,16 @@ def fit_context(text: str) -> str:
     head = head[:BRIEF_CONTEXT // 2]
     room = max(0, BRIEF_CONTEXT - len(head) - 100)
     return f"{head}{mark}\n(the older entries are left out)\n...{log[-room:]}"
+
+
+def _lines(captured: str) -> list[str]:
+    """The lines that tmux capture-pane printed."""
+    return captured.removesuffix("\n").split("\n") if captured else []
+
+
+def plain(line: str) -> str:
+    """A captured line without its colour codes: tmux writes them anew at the start of each capture."""
+    return ESCAPE.sub("", line)
 
 
 def _stat(path: Path):

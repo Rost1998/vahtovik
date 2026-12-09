@@ -326,13 +326,90 @@ def test_the_session_view_is_the_window_with_its_history_or_the_end_of_the_conve
     worker = the_board.page(row["id"]).worker
     view = the_board.screen(worker)
     assert not view.live and view.text.splitlines()[-1].endswith("assistant: Tested.")
-    captured = []
+    pane = _Pane(limit=100)
+    pane.scroll(*(f"line {n}" for n in range(5)))
     monkeypatch.setattr(the_board.tmux, "window", lambda worker_id: Window("@7", worker_id, 0))
-    monkeypatch.setattr(the_board.tmux, "capture", lambda target, colours=False, start=None, end=None: (
-        captured.append((target, colours, start, end))
-        or ("\nold line\n" if start is not None else "\x1b[1m> \x1b[0mready\n\n\n")))
-    assert the_board.screen(worker) == board.SessionView(True, "\x1b[1m> \x1b[0mready", "old line")
-    assert captured == [("@7", True, -board.SCREEN_HISTORY, -1), ("@7", True, None, None)]
+    monkeypatch.setattr(the_board.tmux, "history", pane.history)
+    monkeypatch.setattr(the_board.tmux, "capture", pane.capture)
+    view = the_board.screen(worker)
+    assert (view.live, view.text, _plain(view), view.start) == (
+        True, "\x1b[1m> \x1b[0mready", [f"line {n}" for n in range(5)], 0)
+    assert pane.reads == [("-", -1), (None, None)]  # all of the history, then the screen
+
+
+def _plain(view: board.SessionView) -> list[str]:
+    return [board.plain(line) for line in view.history]
+
+
+class _Pane:
+    """A tmux window: what scrolls off above its screen, kept and dropped as tmux does it."""
+
+    def __init__(self, limit: int):
+        self.lines: list[str] = []
+        self.limit = limit
+        self.reads: list[tuple] = []
+        self.during: list[str] = []  # lines that scroll off while the next read of the history runs
+
+    def scroll(self, *lines: str) -> None:
+        for line in lines:
+            if len(self.lines) >= self.limit:
+                del self.lines[:self.limit // 10]  # tmux drops its oldest tenth at once
+            self.lines.append(line)
+
+    def history(self, target):
+        return len(self.lines), self.limit
+
+    def capture(self, target, colours=False, start=None, end=None):
+        self.reads.append((start, end))
+        if start is None:
+            return "\x1b[1m> \x1b[0mready\n\n\n"
+        self.scroll(*self.during)
+        self.during = []
+        lines = self.lines if start == "-" else self.lines[start:]
+        # tmux writes the colour codes anew at the start of each capture
+        return "".join(("\x1b[0m" if n == 0 else "") + line + "\n" for n, line in enumerate(lines))
+
+
+def test_the_history_reads_only_the_lines_that_scrolled_off_since_the_last_read(project, monkeypatch):
+    from vahtovik.tmux import Window
+
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    the_board = board.Board(cfg)
+    worker = the_board.page(row["id"]).worker
+    pane = _Pane(limit=100)
+    monkeypatch.setattr(the_board.tmux, "window", lambda worker_id: Window("@7", worker_id, 0))
+    monkeypatch.setattr(the_board.tmux, "history", pane.history)
+    monkeypatch.setattr(the_board.tmux, "capture", pane.capture)
+    count = iter(range(1000))
+
+    def read(*new: str) -> board.SessionView:
+        pane.scroll(*new)
+        pane.reads.clear()
+        return the_board.screen(worker)
+
+    def lines(how_many: int) -> list[str]:
+        return [f"line {next(count)}" for _ in range(how_many)]
+
+    view = read(*lines(50))
+    assert _plain(view) == pane.lines and view.start == 0 and pane.reads[0] == ("-", -1)
+    view = read(*lines(7))  # 7 new ones, 3 to join onto, and 9 for lines that scroll off meanwhile
+    assert _plain(view) == pane.lines and pane.reads[0] == (-19, -1)
+    assert _plain(read()) == pane.lines and pane.reads == [(None, None)]  # nothing new: only the screen
+    pane.during = lines(4)
+    view = read(*lines(2))  # 4 more scroll off between the read of the size and the read of the lines
+    assert _plain(view) == pane.lines and len(pane.lines) == 63 and pane.reads[0] == (-14, -1)
+    view = read(*lines(39))  # the history fills up, and tmux drops its oldest 10 lines
+    assert _plain(view) == pane.lines and view.start == 10
+    assert pane.reads[:2] == [(-41, -1), (-51, -1)]  # first as if nothing was dropped, then as if a tenth was
+    view = read(*lines(3))
+    assert _plain(view) == pane.lines and view.start == 10 and pane.reads[0] == (-15, -1)
+    pane.lines[-1] = "line cleared and written again"  # the lines read before are not there any more
+    view = read(*lines(2))
+    assert _plain(view) == pane.lines and view.start == 0 and ("-", -1) in pane.reads
+    pane.lines.clear()  # the history was cleared
+    view = read(*lines(1))
+    assert _plain(view) == pane.lines and pane.reads[0] == ("-", -1)
 
 
 def test_the_files_that_context_md_names_inside_the_worker_folder(tmp_path):
