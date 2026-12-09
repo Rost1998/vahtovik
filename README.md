@@ -472,7 +472,21 @@ By default the page listens only on this machine, so it has no password. To open
 - The AI sessions are those of the web page's short summaries: the stage `digest`'s settings, no tools, a short system prompt of their own, on a Claude account without the reserve; `vahtovik status` counts them in the row `digest`. The workers that finished more than 24 hours ago get none. The texts are kept in `data/gui/descriptions/` and `data/gui/now/`, so starting the list again shows them at once.
 - Only the list's own thread draws. Another thread reads the database every 2 seconds, only for reading, and looks only at the size and time of the conversation files; it reads a file, from its end and only its last lines, when it changed. A pool of threads runs the AI sessions. So the list never waits, also with many workers and long conversations.
 
-The list only shows, as the web page does: change things with the vahtovik agent or the commands.
+### Moving around, and a worker's page
+
+When the list opens, the top line has the highlight: Enter, like `a` or a click on it, unfolds each account's numbers. The up and down arrows move the highlight through the workers, in the order the list shows them. Enter, or a click on a worker, opens its page; Escape goes back to the list, with the same worker highlighted.
+
+A worker's page shows, top to bottom:
+
+- its three lines from the list;
+- all that vahtovik knows about it, as the web page's worker page shows it (what it does, its status, questions, next turn, latest turn, model, who spawned it, its parent, children and watches, messages, session, folder, its extensions' rows), then its artifacts, the newest first;
+- its session's screen, read-only: the tmux window as it is now, with its colours, read every second. Above it is the window's history, up to 2000 lines, to scroll back to with the mouse wheel. The box follows the bottom while you are there, and stays where you scrolled to otherwise. Reading the window does not touch it: it is not a terminal that shows the window, so vahtovik still types messages into it as before. Without an open window, the box shows the end of the worker's conversation instead;
+- the `Tell:` bar, which has the cursor when the page opens: type a message and press Enter, and it goes to the worker as `vahtovik tell` sends it. Under the bar, vahtovik says what it did: typed it into the open window, or queued it for the next turn. The message continues the worker's session, which costs what a turn costs. This is the only thing the list changes;
+- its brief: an AI text of at most 200 words, in Markdown: what the worker has now and where it stands, the main steps that got it there, dated, and what is open. The AI session reads the worker's `context.md` (all of it, or for a long one the sections above the Work log and the end of the Work log, 80,000 characters at most) and the files that `context.md` names by path inside the worker's folder (10 files at most, 20,000 characters each). It writes a brief when the page is open and these changed since the last brief, at most every 2 minutes, before the list's other AI texts. It is a `digest` session like the others, and the briefs are kept in `data/gui/briefs/`.
+
+The page reads its data every 2 seconds and the screen every second, each in a thread of its own; the screen's visible part and its history are drawn apart, each only when it changed.
+
+The list only shows, as the web page does, except the `Tell:` bar: change things with the vahtovik agent or the commands.
 
 ## Configuration
 
@@ -538,7 +552,7 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 | `log [TEXT] [-n N] [-f]` | the last N journal lines (default 40, 0 for all) that contain TEXT; `-f` keeps showing new lines |
 | `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the Claude accounts, their priority, which sessions use each, and their usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
 | `gui [--host 127.0.0.1] [--port 8765]` | serve a web page of the workers: a card per worker, in rows by status, the ones that finished more than 24 hours ago in a drop-down list, and a page of details per worker; it only shows, and extensions add your own information (see Web page) |
-| `board` | show a list of the workers in this terminal: the usage limits, the dollars spent in 24 hours and 30 days, and a sign that says whether the list and vahtovik work; then the workers in groups by status, each with its name line, its description and what it is doing now; it only shows (see Terminal list) |
+| `board` | show a list of the workers in this terminal: the usage limits, the dollars spent in 24 hours and 30 days, and a sign that says whether the list and vahtovik work; then the workers in groups by status, each with its name line, its description and what it is doing now. A worker's page shows all about it, its session's screen read-only, a `Tell:` bar, and its brief (see Terminal list) |
 | `install-timer [--every 1m]` | start vahtovik periodically with a systemd user timer |
 | `uninstall-timer` | remove that timer |
 | `check` | validate the config, the knowledge layer, the skills and credentials of roles, sources and channels, `claude`, the Claude accounts (who each is logged in as, its token, its link to the shared conversations, its trust of the project folder), and tmux |
