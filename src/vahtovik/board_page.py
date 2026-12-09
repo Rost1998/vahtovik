@@ -2,7 +2,8 @@
 
 Top to bottom: the worker's three lines from the list; all that vahtovik knows about it; its artifacts, folded; the
 brief, an AI text of what the worker has now and how it got there; its session's screen, read-only, with the history
-above it to scroll back to; and the Tell bar, which passes a message as `vahtovik tell` does.
+above it to scroll back to; the Tell bar, which passes a message as `vahtovik tell` does; and a button that opens
+the worker's own window as `vahtovik open` does, until the person detaches from it.
 
 As in the list, the interface's own thread only draws: the page's data is read every PAGE_EVERY seconds and the
 screen every SCREEN_EVERY seconds, each in a thread of its own, and drawn only when it changed. The screen's
@@ -12,16 +13,20 @@ piece again, however long the history is."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 from rich.console import Group as Lines
 from rich.console import RenderableType
 from rich.markdown import Markdown
 from rich.table import Table
 from rich.text import Text as Line
-from textual.app import ComposeResult
+from textual.app import ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Collapsible, Footer, Input, Static
+from textual.widgets import Button, Collapsible, Footer, Input, Static
 
 from . import board, operations
 from .board_app import SPINNER, worker_block
@@ -31,6 +36,15 @@ from .tmux import Tmux
 PAGE_EVERY = 2.0  # seconds between two reads of the page's data
 SCREEN_EVERY = 1.0  # seconds between two reads of the worker's screen
 PIECE = 500  # lines of the screen's history drawn as one piece: new lines draw only the last piece again
+GREEN, RED = "#3fb950", "bold #e5534b"
+
+
+def open_note() -> str:
+    """What the button next to the note does, and how to come back from the window it opens."""
+    detach = ("the prefix twice, then d: Ctrl-b Ctrl-b d with tmux's own keys" if os.environ.get("TMUX")
+              else "the prefix, then d: Ctrl-b d with tmux's own keys")
+    return (f"its tmux window, as `vahtovik open` shows it; to come back here, detach: {detach}. Without a "
+            "running session it starts one, which costs what a turn costs")
 
 
 def pieces(lines: tuple[str, ...], start: int) -> dict[int, str]:
@@ -82,7 +96,7 @@ def brief_block(text: board.Text, frame: int) -> RenderableType:
 class WorkerScreen(Screen):
     """The page of one worker."""
 
-    BINDINGS = [Binding("escape", "back", "back to the list")]
+    BINDINGS = [Binding("escape", "back", "back to the list"), Binding("ctrl+o", "open_window", "open its window")]
     CSS = """
     #head { height: auto; padding: 0 1 1 1; border-bottom: solid $panel-lighten-2; }
     #page { height: 1fr; padding: 0 1; }
@@ -98,6 +112,9 @@ class WorkerScreen(Screen):
     #tell-label { width: auto; padding: 0 1 0 0; text-style: bold; }
     #tell { width: 1fr; padding: 0 1; background: $boost; }
     #told { height: auto; padding: 0 1; }
+    #openbar { height: auto; }
+    #open-note { width: 1fr; padding: 0 0 0 2; color: $text-muted; }
+    #opened { height: auto; padding: 0 1; }
     """
 
     def __init__(self, the_board: board.Board, worker_id: str):
@@ -124,6 +141,10 @@ class WorkerScreen(Screen):
                 yield Input(placeholder="a message, then Enter: it goes as `vahtovik tell` sends it", id="tell",
                             compact=True)
             yield Static("", id="told")
+            with Horizontal(id="openbar"):
+                yield Button("Open its window", id="open", variant="primary", compact=True)
+                yield Static(open_note(), id="open-note")
+            yield Static("", id="opened")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -269,13 +290,44 @@ class WorkerScreen(Screen):
     def told(self, lines: list[str], ok: bool) -> None:
         shown = Line()
         for line in lines:
-            shown.append(f"→ {line.split(': ', 1)[-1]}\n", style="#3fb950" if ok else "bold #e5534b")
+            shown.append(f"→ {line.split(': ', 1)[-1]}\n", style=GREEN if ok else RED)
         self.query_one("#told", Static).update(shown)
         tell = self.query_one("#tell", Input)
         tell.disabled = False
         if ok:
             tell.value = ""
         tell.focus()
+
+    # opening its window
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "open":
+            self.action_open_window()
+
+    def action_open_window(self) -> None:
+        """Hand the terminal to `vahtovik open` until the person detaches from the worker's window, then show this
+        page again as it was."""
+        cfg = self.board.cfg
+        command = [sys.executable, "-m", "vahtovik", "open", self.worker_id]
+        try:
+            with self.app.suspend():
+                done = subprocess.run(command, cwd=cfg.root, env={**os.environ, "VAHTOVIK_HOME": str(cfg.root)},
+                                      stderr=subprocess.PIPE, text=True)
+        except SuspendNotSupported:
+            self._opened(f"this terminal cannot be handed over: run `vahtovik open {self.worker_id}` in another one",
+                         False)
+            return
+        except OSError as exc:
+            self._opened(f"could not run `vahtovik open`: {exc}", False)
+            return
+        why = [line for line in (done.stderr or "").splitlines() if line.strip()]
+        if done.returncode:
+            self._opened(why[-1] if why else f"`vahtovik open` failed with exit code {done.returncode}", False)
+        else:
+            self._opened("`vahtovik open` is done: the session goes on in its window", True)
+
+    def _opened(self, text: str, ok: bool) -> None:
+        self.query_one("#opened", Static).update(Line(f"→ {text}", style=GREEN if ok else RED))
 
     def action_back(self) -> None:
         self.app.pop_screen()

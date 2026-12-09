@@ -165,7 +165,7 @@ def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell
             await _until(pilot, lambda: page.page is not None and "Spawned" in _text(page.query_one("#facts").content))
             assert workers.name(state.worker(order[1])) in _text(page.query_one("#head").content)
             assert [w.id for w in page.query_one("#page").children] == [
-                "facts", "artifacts-fold", "brief", "screen", "tellbar", "told"]
+                "facts", "artifacts-fold", "brief", "screen", "tellbar", "told", "openbar", "opened"]
             fold = page.query_one("#artifacts-fold", Collapsible)
             assert fold.has_class("empty")  # this worker has no artifacts: no fold
             state.add_artifact(order[1], "a1", "p1", "src-a", "First item", "https://example.com/a1", "poller",
@@ -264,3 +264,52 @@ def test_the_history_is_drawn_in_pieces_and_only_the_pieces_that_changed_again(p
             await pilot.press("escape", "q")
 
     asyncio.run(run())
+
+
+def test_the_button_hands_the_terminal_to_vahtovik_open_and_shows_the_page_again(project, monkeypatch):
+    import contextlib
+    import subprocess
+    import sys
+    import types
+
+    from vahtovik import board_page
+
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+    ran = []
+    answers = iter([(1, "some log line\nvahtovik: r1/busy is busy; try again in a moment\n"), (0, "")])
+
+    def run(command, cwd=None, env=None, stderr=None, text=None):
+        ran.append((command, cwd, env["VAHTOVIK_HOME"], list(suspended)))  # inside suspend()
+        code, err = next(answers)
+        return subprocess.CompletedProcess(command, code, None, err)
+
+    monkeypatch.setattr(board_page, "subprocess", types.SimpleNamespace(run=run, PIPE=subprocess.PIPE))
+    suspended = []
+
+    async def go():
+        app = board_app.BoardApp(cfg)
+
+        @contextlib.contextmanager
+        def suspend():  # the test's terminal cannot be handed over
+            suspended.append("in")
+            yield
+            suspended.append("out")
+
+        monkeypatch.setattr(app, "suspend", suspend)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _until(pilot, lambda: app.blocks)
+            app.open_worker(row["id"])
+            await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen) and app.screen.page)
+            page = app.screen
+            await pilot.press("ctrl+o")
+            await _until(pilot, lambda: "is busy" in _text(page.query_one("#opened").content))
+            assert ran == [([sys.executable, "-m", "vahtovik", "open", row["id"]], cfg.root, str(cfg.root), ["in"])]
+            assert suspended == ["in", "out"]
+            await pilot.click("#open")
+            await _until(pilot, lambda: "is done" in _text(page.query_one("#opened").content))
+            assert isinstance(app.screen, board_page.WorkerScreen)  # the same page, as it was
+            await pilot.press("escape", "q")
+
+    asyncio.run(go())
