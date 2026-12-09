@@ -57,7 +57,7 @@ def test_the_groups_their_order_and_what_each_worker_does(project):
     assert found["fresh"].doing == "Released 0.14.0."
     assert found["lazy"].doing == "(no turn has ended yet)" and found["lazy"].when == "idle"
     assert found["busy"].live and found["busy"].doing == "starting" and found["busy"].conversation is None
-    assert found["bg"].live and found["bg"].doing == "waits for: waits for the test run"
+    assert found["bg"].live and found["bg"].doing == "waits for the test run"
     assert not found["old"].live and found["busy"].model == "opus · xhigh"
 
 

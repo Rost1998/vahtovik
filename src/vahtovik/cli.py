@@ -369,6 +369,15 @@ def cmd_gui(args) -> int:
     return 0
 
 
+def cmd_board(args) -> int:
+    from . import board_app  # Textual loads only for the list
+
+    cfg, state = _load()  # makes the database or brings it up to date; the list then only reads it
+    state.close()
+    board_app.run(cfg)
+    return 0
+
+
 PERIODS = {"24 hours": timedelta(days=1), "30 days": timedelta(days=30)}
 
 
@@ -1038,6 +1047,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "the network, without a password)")
     p.add_argument("--port", type=int, default=8765, help="the port (default 8765)")
     p.set_defaults(func=cmd_gui)
+
+    p = sub.add_parser("board", help="show a list of the workers in this terminal: what each one is and what it is "
+                                     "doing now, and the usage limits")
+    p.set_defaults(func=cmd_board)
 
     p = sub.add_parser("log", help="show the journal of what vahtovik did")
     p.add_argument("text", nargs="?", default="",

@@ -1,0 +1,312 @@
+"""The terminal list of the workers, drawn with Textual: `vahtovik board`. board.py gives what it shows.
+
+The interface's own thread only draws. A thread of its own reads a snapshot every REFRESH seconds and asks for
+the AI texts it needs, which a pool of threads writes (board.Board). A timer every SPIN seconds turns the marks of
+the texts being written and shows the texts that have come: a worker's block is drawn again only when what it
+shows changed, and the list is built again only when a worker moved, came or went."""
+
+from __future__ import annotations
+
+import colorsys
+from datetime import datetime
+
+from rich.console import Group as Lines
+from rich.console import RenderableType
+from rich.table import Table
+from rich.text import Text as Line
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import VerticalScroll
+from textual.widgets import Footer, Static
+
+from . import board
+from .config import Config
+
+REFRESH = 2.0  # seconds between two reads of the database
+SPIN = 0.15  # seconds between two frames of the marks
+SPINNER = "|/-\\"
+WHY_SHOWN = 80  # characters of why a text could not be written
+WIDTHS = {"name": 40, "role": 24, "when": 14}  # the most the columns of the name line take
+STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "waiting": "bold #d9a21b",
+                 "maintenance": "bold #e5534b", "failed": "bold #e5534b", "finished": "bold #3fb950"}
+
+
+def colour(used: float, total: float) -> str:
+    """Green when nothing is used, red when all is: the hue of the web page's numbers."""
+    share = min(1.0, max(0.0, used / total)) if total else 1.0
+    red, green, blue = colorsys.hls_to_rgb((1 - share) * 120 / 360, 0.5, 0.75)
+    return f"bold #{round(red * 255):02x}{round(green * 255):02x}{round(blue * 255):02x}"
+
+
+def limits_line(limits: board.Limits | None, at: datetime | None, error: str | None = None) -> RenderableType:
+    """The top line: what the accounts that can take work have used of each limit, and the time of the data."""
+    left = Line("used  ", style="dim")
+    if limits is None:
+        left.append("no Claude accounts", style="dim")
+    elif not limits.line:
+        left.append("no usage numbers", style="dim")
+    for number, limit in enumerate(limits.line if limits else ()):
+        if number:
+            left.append(" · ", style="dim")
+        left.append(f"{round(limit.used)}/{round(limit.total)}%", style=colour(limit.used, limit.total))
+        left.append(f" {limit.label}")
+    right = Line(f"{at.astimezone():%H:%M:%S}" if at else "", style="dim")
+    if error:
+        right = Line(f"could not read: {error}  ", style="bold #e5534b") + right
+    grid = Table.grid(expand=True)
+    grid.add_column(ratio=1)
+    grid.add_column(justify="right", no_wrap=True)
+    grid.add_row(left, right)
+    return grid
+
+
+def accounts_table(limits: board.Limits | None) -> RenderableType:
+    """Each account's own numbers: the percent it has used of each limit, and why it does not count, if so."""
+    if limits is None or not limits.accounts:
+        return Line("")
+    labels = list(dict.fromkeys([limit.label for limit in limits.line]
+                                + [label for a in limits.accounts for label, _ in a.used or ()]))
+    table = Table(box=None, padding=(0, 2, 0, 0), show_edge=False, header_style="dim")
+    table.add_column("")
+    for label in labels:
+        table.add_column(label, justify="right")
+    table.add_column("")
+    sums = {limit.label: limit for limit in limits.line}
+    table.add_row(Line("all", style="bold"),
+                  *[Line(f"{round(sums[label].used)}/{round(sums[label].total)}%",
+                         style=colour(sums[label].used, sums[label].total)) if label in sums else Line("—")
+                    for label in labels], Line(""))
+    for account in limits.accounts:
+        used = dict(account.used or ())
+        table.add_row(Line(account.name),
+                      *[Line(f"{round(used[label])}%", style=colour(used[label], 100)) if label in used
+                        else Line("—", style="dim") for label in labels],
+                      Line(f"{account.note}, not counted" if account.note else "", style="dim"))
+    return table
+
+
+def mark(text: board.Text, frame: int) -> Line:
+    """The mark in front of a text: turning while it is being written, a dot while it waits for its turn."""
+    if text.progress == "running":
+        return Line(SPINNER[frame % len(SPINNER)], style="bold")
+    if text.progress == "queued":
+        return Line("·", style="dim")
+    return Line("")
+
+
+def worker_block(worker: board.Worker, description: board.Text, doing: board.Text, widths: dict[str, int],
+                 frame: int, now: float | None = None) -> RenderableType:
+    """A worker's three lines: its name line, its description, and what it is doing now."""
+    head = Line(no_wrap=True, overflow="ellipsis")
+    head.append(fit(worker.name, widths["name"]), style="bold")
+    head.append(" │ ", style="dim")
+    head.append(fit(worker.role, widths["role"]), style="dim")
+    head.append(" │ ", style="dim")
+    head.append(fit(worker.when, widths["when"]), style=STATUS_STYLES.get(worker.status, "dim"))
+    head.append(" │ ", style="dim")
+    head.append(worker.model, style="dim")
+    about = Line(description.text, style="" if description.at else "dim italic")
+    now_line = Line("Doing now: ", style="dim bold")
+    now_line.append(doing.text or "—")
+    if doing.at:
+        now_line.append(f"  {board.ago(doing.at, now)}", style="dim")
+    for text, line in ((description, about), (doing, now_line)):
+        if text.progress == "failed" and text.why:
+            why = text.why if len(text.why) <= WHY_SHOWN else text.why[:WHY_SHOWN - 3] + "..."
+            line.append(f"  (no AI text: {why})", style="dim")
+    rows = Table.grid(expand=True)
+    rows.add_column(width=2, no_wrap=True)
+    rows.add_column(ratio=1)
+    rows.add_row(mark(description, frame), about)
+    rows.add_row(mark(doing, frame), now_line)
+    return Lines(head, rows)
+
+
+def fit(text: str, width: int) -> str:
+    """The text in exactly `width` characters: cut with an ellipsis, or filled with spaces."""
+    return (text if len(text) <= width else text[:max(0, width - 1)] + "…").ljust(width)
+
+
+def column_widths(snapshot: board.Snapshot, old_shown: bool) -> dict[str, int]:
+    """The widths of the name line's columns: the longest of the workers shown, at most WIDTHS."""
+    shown = [w for g in snapshot.groups if old_shown or not g.old for w in g.workers]
+    return {column: min(most, max([len(getattr(w, column)) for w in shown] or [0]))
+            for column, most in WIDTHS.items()}
+
+
+class LimitsLine(Static):
+    def on_click(self) -> None:
+        self.app.action_accounts()
+
+
+class GroupTitle(Static):
+    def __init__(self, title: str, count: int, old: bool, open_: bool):
+        self.old = old
+        if old:
+            text = f"{'▾' if open_ else '▸'} {title} · {count}   f: {'fold' if open_ else 'unfold'}"
+        else:
+            text = f"▌ {title} · {count}"
+        super().__init__(text, classes="group old" if old else "group")
+
+    async def on_click(self) -> None:
+        if self.old:
+            await self.app.run_action("old")
+
+
+class WorkerBlock(Static):
+    def __init__(self, worker_id: str):
+        super().__init__("", classes="worker")
+        self.worker_id = worker_id
+        self.shown: tuple | None = None  # what it shows, to redraw only when that changed
+
+
+class BoardApp(App):
+    """The list. It only shows: changes go through the vahtovik agent and vahtovik's commands."""
+
+    TITLE = "vahtovik"
+    ENABLE_COMMAND_PALETTE = False
+    CSS = """
+    LimitsLine { height: auto; padding: 0 1; }
+    #accounts { height: auto; padding: 0 1 0 3; display: none; }
+    #accounts.shown { display: block; }
+    #list { height: 1fr; }
+    .group { margin-top: 1; padding: 0 1; background: $boost; text-style: bold; }
+    .group.old { color: $text-muted; }
+    .worker { height: auto; padding: 0 1 0 2; margin-top: 1; }
+    #empty { padding: 1 2; color: $text-muted; }
+    """
+    BINDINGS = [
+        Binding("q", "quit", "quit"),
+        Binding("a", "accounts", "each account"),
+        Binding("f", "old", "old finished"),
+        Binding("ctrl+c", "quit", show=False, priority=True),
+    ]
+
+    def __init__(self, cfg: Config, the_board: board.Board | None = None):
+        super().__init__()
+        self.cfg = cfg
+        self.board = the_board or board.Board(cfg)
+        self.snapshot: board.Snapshot | None = None
+        self.layout_key: tuple | None = None
+        self.blocks: dict[str, WorkerBlock] = {}
+        self.widths: dict[str, int] = {}
+        self.reading = False
+        self.error: str | None = None
+        self.old_open = False
+        self.frame = 0
+
+    def compose(self) -> ComposeResult:
+        yield LimitsLine(limits_line(None, None), id="limits")
+        yield Static("", id="accounts")
+        with VerticalScroll(id="list"):
+            yield Static("reading...", id="empty")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.set_interval(REFRESH, self.read)
+        self.set_interval(SPIN, self.spin)
+        self.read()
+
+    def on_unmount(self) -> None:
+        self.board.close()
+
+    # reading, in a thread of its own
+
+    def read(self) -> None:
+        if self.reading:
+            return
+        self.reading = True
+        self.run_worker(self._read, thread=True, group="read", exit_on_error=False)
+
+    def _read(self) -> None:
+        try:
+            snapshot = self.board.snapshot()
+            self.board.ask(snapshot)
+            self.call_from_thread(self.show, snapshot)
+        except Exception as exc:  # noqa: BLE001 - it shows at the top, and the next read tries again
+            self.call_from_thread(self.show_error, f"{type(exc).__name__}: {exc}")
+        finally:
+            self.reading = False
+
+    # drawing
+
+    def show_error(self, error: str) -> None:
+        self.error = error
+        self._draw_limits()
+
+    async def show(self, snapshot: board.Snapshot) -> None:
+        self.snapshot, self.error = snapshot, None
+        self._draw_limits()
+        await self._draw_list()
+
+    def _draw_limits(self) -> None:
+        snapshot = self.snapshot
+        self.query_one("#limits", LimitsLine).update(
+            limits_line(snapshot.limits if snapshot else None, snapshot.at if snapshot else None, self.error))
+        self.query_one("#accounts", Static).update(accounts_table(snapshot.limits if snapshot else None))
+
+    async def _draw_list(self) -> None:
+        snapshot = self.snapshot
+        if snapshot is None:
+            return
+        key = (self.old_open, tuple((g.title, tuple(w.id for w in g.workers)) for g in snapshot.groups))
+        widths = column_widths(snapshot, self.old_open)
+        if key != self.layout_key or widths != self.widths:
+            self.layout_key, self.widths = key, widths
+            await self._build(snapshot)
+        for worker in self._shown():
+            self._draw_worker(worker)
+
+    async def _build(self, snapshot: board.Snapshot) -> None:
+        """Build the list again: its group titles and a block for each worker shown."""
+        container = self.query_one("#list", VerticalScroll)
+        widgets: list[Static] = []
+        self.blocks = {}
+        for group in snapshot.groups:
+            widgets.append(GroupTitle(group.title, len(group.workers), group.old, self.old_open))
+            if group.old and not self.old_open:
+                continue
+            for worker in group.workers:
+                self.blocks[worker.id] = WorkerBlock(worker.id)
+                widgets.append(self.blocks[worker.id])
+        if not widgets:
+            widgets.append(Static("No workers.", id="empty"))
+        await container.remove_children()
+        await container.mount_all(widgets)
+
+    def _shown(self) -> list[board.Worker]:
+        if self.snapshot is None:
+            return []
+        return [w for g in self.snapshot.groups if self.old_open or not g.old for w in g.workers]
+
+    def _draw_worker(self, worker: board.Worker) -> None:
+        block = self.blocks.get(worker.id)
+        if block is None:
+            return
+        description, doing = self.board.description(worker), self.board.doing_now(worker)
+        moving = "running" in (description.progress, doing.progress)
+        age = board.ago(doing.at) if doing.at else ""
+        shown = (worker, description, doing, age, self.frame % len(SPINNER) if moving else None, self.widths)
+        if shown != block.shown:
+            block.shown = shown
+            block.update(worker_block(worker, description, doing, self.widths, self.frame))
+
+    def spin(self) -> None:
+        """Turn the marks of the texts being written, and draw the texts that have just come."""
+        self.frame += 1
+        for worker in self._shown():  # each one only if what it shows changed
+            self._draw_worker(worker)
+
+    # keys and clicks
+
+    def action_accounts(self) -> None:
+        self.query_one("#accounts", Static).toggle_class("shown")
+
+    async def action_old(self) -> None:
+        self.old_open = not self.old_open
+        await self._draw_list()
+
+
+def run(cfg: Config) -> None:
+    """Show the list until the person quits it."""
+    BoardApp(cfg).run()

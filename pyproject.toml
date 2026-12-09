@@ -8,6 +8,7 @@ requires-python = ">=3.11"
 dependencies = [
     "pyyaml>=6",
     "jsonschema>=4",
+    "textual>=8.2.8",
 ]
 
 [project.scripts]

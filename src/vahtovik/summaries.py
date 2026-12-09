@@ -88,9 +88,8 @@ class Pool:
 class Summaries:
     """The texts of one kind, one per worker, kept in data/gui/<kind>/<worker id>.json."""
 
-    def __init__(self, cfg: Config, kind: str, pool: Pool, on_done: Callable[[str], None] | None = None):
+    def __init__(self, cfg: Config, kind: str, pool: Pool):
         self.cfg, self.kind, self.pool = cfg, kind, pool
-        self.on_done = on_done  # called with the worker id once a text of it was written or failed
         self.folder = cfg.data_dir / "gui" / kind
         self.last: dict[str, Summary | None] = {}  # worker id -> its newest text; loaded from its file at first use
         self.running: set[str] = set()  # waiting for their turn in the pool, or being written
@@ -162,8 +161,6 @@ class Summaries:
                 self.last[worker] = summary
             else:
                 self.failed[worker] = (time.monotonic() + retry.total_seconds(), error or "no answer")
-        if self.on_done is not None:
-            self.on_done(worker)
 
     def close(self) -> None:
         """Start no more sessions, and drop the ones that wait for their turn, which would still run, and cost,

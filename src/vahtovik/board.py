@@ -23,7 +23,6 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -135,14 +134,14 @@ class Text:
 
 
 class Board:
-    """The list's data and its AI texts. `on_change` is called, in a pool thread, when a text was written."""
+    """The list's data and its AI texts."""
 
-    def __init__(self, cfg: Config, on_change: Callable[[str], None] | None = None):
+    def __init__(self, cfg: Config):
         self.cfg = cfg
         self.claude = Claude(cfg)
         self.pool = summaries.Pool(AT_ONCE, "board")
-        self.descriptions = summaries.Summaries(cfg, "descriptions", self.pool, on_change)
-        self.now = summaries.Summaries(cfg, "now", self.pool, on_change)
+        self.descriptions = summaries.Summaries(cfg, "descriptions", self.pool)
+        self.now = summaries.Summaries(cfg, "now", self.pool)
         self.files: dict[str, Path] = {}  # session id -> its conversation file, once found
         self.steps: dict[str, tuple[tuple[int, int], str]] = {}  # worker id -> (seen, the last step of its file)
 
@@ -184,7 +183,7 @@ class Board:
                 info = None
             seen = (info.st_size, info.st_mtime_ns) if info else None
             doing = (self._last_step(row["id"], path, seen) if seen else "") or (
-                f"waits for: {reason}" if status == "background" and reason else "starting")
+                reason if status == "background" and reason else "starting")
         else:
             doing = doing_text(state, row)
         return Worker(row["id"], workers.name(row), workers.label(row), row["role"], status, when(row, now),
