@@ -5,7 +5,7 @@ import time
 import pytest
 from conftest import artifact, give, launch_turn, status_action, turn_answer, until, watchdog_answer, work_log
 
-from vahtovik import delivery, knowledge, watchdog, workers
+from vahtovik import delivery, knowledge, util, watchdog, workers
 from vahtovik.stages import worker_turn
 from vahtovik.tmux import Tmux, Window
 
@@ -363,6 +363,49 @@ def test_conversation_tail_shows_messages_commands_and_stops(tmp_path, kyiv_summ
         "17:43:15 user: [result] Command running in background\n"
         "17:43:19 (the agent stopped)")
     assert watchdog.conversation_tail(None) == "(no conversation file)"
+
+
+@pytest.mark.parametrize("ending", ["\n", "", "\n\n"])
+def test_last_lines_are_the_ones_a_whole_read_gives(tmp_path, monkeypatch, ending):
+    monkeypatch.setattr(util, "TAIL_BLOCK", 7)  # many blocks, and lines cut by their borders
+    path = tmp_path / "f.jsonl"
+    path.write_text("\n".join(f"line {n} ✓ {'x' * (n % 13)}" for n in range(60)) + ending)
+    whole = path.read_text().split("\n")
+    whole = whole[:-1] if whole[-1] == "" else whole
+    for count in (1, 5, 59, 60, 61, 500):
+        assert util.last_lines(path, count) == whole[-count:]
+    empty = tmp_path / "empty"
+    empty.write_text("")
+    assert util.last_lines(empty, 5) == []
+
+
+def test_last_lines_read_only_the_end_of_a_big_file(tmp_path, monkeypatch):
+    path = tmp_path / "big.jsonl"
+    path.write_bytes(b"x" * 20_000_000 + b"\n" + b"\n".join(b"tail %d" % n for n in range(10)) + b"\n")
+    read = []
+    real_open = open
+
+    class Counting:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def seek(self, *args):
+            return self.handle.seek(*args)
+
+        def read(self, size):
+            data = self.handle.read(size)
+            read.append(len(data))
+            return data
+
+    monkeypatch.setattr(util, "open", lambda *a, **k: Counting(real_open(*a, **k)), raising=False)
+    assert util.last_lines(path, 3) == ["tail 7", "tail 8", "tail 9"]
+    assert sum(read) <= util.TAIL_BLOCK
 
 
 def test_long_turn_is_reported_once(project, caplog):

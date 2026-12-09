@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import time
-from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,7 +21,7 @@ from .config import Config
 from .stages import worker_turn
 from .state import State
 from .tmux import Tmux, Window
-from .util import duration, human, load_schema, plural, render
+from .util import duration, human, last_lines, load_schema, plural, render
 
 log = logging.getLogger(__name__)
 
@@ -210,27 +209,29 @@ def _facts(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Sessi
 
 
 def conversation_tail(path: Path | None, entries: int = 30, width: int = 400) -> str:
-    """The last messages of a Claude Code conversation file, one short line each."""
+    """The last messages of a Claude Code conversation file, one short line each. It reads only the end of the
+    file, which grows to many megabytes."""
     if path is None:
         return "(no conversation file)"
     lines = []
-    with open(path, errors="replace") as handle:
-        for raw in deque(handle, maxlen=500):
-            try:
-                item = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            kind, when = item.get("type"), _clock(item.get("timestamp"))
-            if kind == "system" and item.get("subtype") == "turn_duration":
-                lines.append(f"{when} (the agent stopped)")
-                continue
-            if kind not in ("user", "assistant"):
-                continue
-            content = (item.get("message") or {}).get("content")
-            parts = [content] if isinstance(content, str) else [_block(b) for b in content or [] if isinstance(b, dict)]
-            text = " ".join(" ".join(p for p in parts if p).split())
-            if text:
-                lines.append(f"{when} {kind}: {text[:width]}")
+    for raw in last_lines(path, 500):
+        try:
+            item = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        kind, when = item.get("type"), _clock(item.get("timestamp"))
+        if kind == "system" and item.get("subtype") == "turn_duration":
+            lines.append(f"{when} (the agent stopped)")
+            continue
+        if kind not in ("user", "assistant"):
+            continue
+        content = (item.get("message") or {}).get("content")
+        parts = [content] if isinstance(content, str) else [_block(b) for b in content or [] if isinstance(b, dict)]
+        text = " ".join(" ".join(p for p in parts if p).split())
+        if text:
+            lines.append(f"{when} {kind}: {text[:width]}")
     return "\n".join(lines[-entries:]) or "(empty)"
 
 

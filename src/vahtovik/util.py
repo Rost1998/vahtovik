@@ -74,6 +74,30 @@ def tail(text: str, limit: int = 500) -> str:
     return text if len(text) <= limit else "..." + text[-limit:]
 
 
+TAIL_BLOCK = 64 * 1024  # last_lines reads this much at a time, backwards from the end
+
+
+def last_lines(path: Path, count: int) -> list[str]:
+    """The last `count` lines of a file, read backwards from its end in blocks, so a big file costs only its end.
+    A last line that a writer has not ended yet is one of them."""
+    with open(path, "rb") as handle:
+        at = handle.seek(0, os.SEEK_END)
+        blocks: list[bytes] = []
+        newlines = 0
+        while at > 0 and newlines <= count:
+            step = min(TAIL_BLOCK, at)
+            at -= step
+            handle.seek(at)
+            blocks.append(handle.read(step))
+            newlines += blocks[-1].count(b"\n")
+    lines = b"".join(reversed(blocks)).split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    if at > 0:
+        lines.pop(0)  # it may start in the middle
+    return [line.decode(errors="replace") for line in lines[-count:]]
+
+
 def headings_down(text: str) -> str:
     """Make every heading level 4, so text put under a level-2 or level-3 heading stays inside that one part."""
     return re.sub(r"^#+ ", "#### ", text, flags=re.MULTILINE)
