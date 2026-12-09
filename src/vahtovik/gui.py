@@ -28,11 +28,10 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import account_moves, accounts, context_file, knowledge, operations, usage_limits, workers
-from .claude_session import Claude, SessionSpec
+from . import accounts, context_file, knowledge, operations, summaries, usage_limits, workers
 from .config import Config, ConfigError
 from .state import State
-from .util import duration, human, plural, render, run_json_script, write_atomic
+from .util import human, plural, render, run_json_script
 
 log = logging.getLogger(__name__)
 
@@ -52,9 +51,7 @@ SUMMARY_PLACEHOLDER = "_Not processed yet._"  # what context.md's Summary says b
 DIGEST_FROM = 400  # a Summary shorter than this shows as it is; a longer one gets a short summary on top
 DIGESTS_AT_ONCE = 2
 DIGEST_AGAIN = timedelta(minutes=2)  # a new short summary of a worker at most this often, for a Summary that changes
-DIGEST_RETRY = timedelta(minutes=10)  # after a session that failed
-DIGEST_WAIT = timedelta(minutes=2)  # after no Claude account could take it
-DIGEST_SHOWN = 600  # a longer answer is cut
+DIGEST_RETRY = summaries.RETRY  # after a session that failed
 DIGEST_SYSTEM = """You write the short summary of a worker of vahtovik, an orchestrator of AI workers, for a person \
 who glances at a web page of the workers. You get the Summary section of the worker's context.md: the worker's own \
 notes on the state of its work, often long, repetitive, and full of details and corrections.
@@ -239,140 +236,47 @@ def run_script(cfg: Config, skill_name: str, worker: str) -> Answer:
 # the short summaries of long Summaries
 
 @dataclass
-class Digest:
-    """A short summary that an AI session wrote of a worker's Summary."""
-    of: str  # the sha256 of the Summary it was written of
-    text: str
-    at: float  # time.time() when it was written
-
-
-@dataclass
 class DigestView:
     """What the worker page shows above the Summary: the digest, if there is one, and a note about it."""
     text: str | None
     note: str | None
 
 
-class Digests:
+class Digests(summaries.Summaries):
     """The short summary of each worker's Summary, kept in data/gui/digests/<worker id>.json. `view` gives it at once.
     When there is none of the Summary as it is now, it starts an AI session in the background that writes one, and
     the page's next reload shows it. Only the pages that a person opens cost anything, and each Summary only once."""
 
     def __init__(self, cfg: Config):
-        self.cfg = cfg
-        self.folder = cfg.data_dir / "gui" / "digests"
-        self.last: dict[str, Digest | None] = {}  # worker id -> its newest digest; loaded from its file at first use
-        self.running: set[str] = set()
-        self.failed: dict[str, tuple[float, str]] = {}  # worker id -> (time.monotonic() to try again after, why)
-        self.lock = threading.Lock()
-        self.pool = ThreadPoolExecutor(max_workers=DIGESTS_AT_ONCE, thread_name_prefix="gui-digest")
-        self.closed = False
-
-    def close(self) -> None:
-        """The page stops: start no more sessions, and drop the ones that wait for their turn, which would still
-        run, and cost, after Ctrl-C. The ones that run end by themselves: Ctrl-C reaches their `claude` too."""
-        with self.lock:
-            self.closed = True
-        self.pool.shutdown(wait=False, cancel_futures=True)
+        super().__init__(cfg, "digests", summaries.Pool(DIGESTS_AT_ONCE, "gui-digest"))
 
     def view(self, row, summary: str) -> DigestView | None:
         """The digest of a worker's Summary, or None for a Summary short enough to read as it is."""
         if len(summary) < DIGEST_FROM:
             return None
         worker, of = row["id"], hashlib.sha256(summary.encode()).hexdigest()
-        with self.lock:
-            digest = self._digest(worker)
-            if digest is not None and digest.of == of:
-                return DigestView(digest.text, None)
-            failure = self.failed.get(worker)
-            start = (not self.closed and worker not in self.running
-                     and not (failure and time.monotonic() < failure[0])
-                     and not (digest and time.time() - digest.at < DIGEST_AGAIN.total_seconds()))
-            if start:
-                self.running.add(worker)
-                self.failed.pop(worker, None)
-            running = worker in self.running
-        if start:
-            facts = {"id": worker, "label": workers.label(row), "name": workers.name(row), "role": row["role"],
-                     "title": row["title"], "status": row["status"]}
-            self.pool.submit(self._run, facts, summary, of)
-        if running:
+        digest = self.get(worker)
+        if digest is not None and digest.of == of:
+            return DigestView(digest.text, None)
+        facts = {"id": worker, "label": workers.label(row), "name": workers.name(row), "role": row["role"],
+                 "title": row["title"], "status": row["status"]}
+        self.ask(worker, of, lambda: make_digest(self.cfg, facts, summary), DIGEST_AGAIN)
+        progress, why = self.progress(worker)
+        if progress in ("running", "queued"):
             note = "writing a new short summary..." if digest else "writing a short summary..."
-        elif failure and not start:
-            note = f"no short summary: {failure[1]}"
         else:
-            note = None
+            note = f"no short summary: {why}" if progress == "failed" else None
         if digest is not None:
             note = "of an earlier summary" + (f"; {note}" if note else ", a new one comes soon")
         return DigestView(digest.text if digest else None, note)
 
-    def _digest(self, worker: str) -> Digest | None:
-        if worker not in self.last:
-            try:
-                data = json.loads((self.folder / f"{worker}.json").read_text())
-                self.last[worker] = Digest(str(data["of"]), str(data["text"]), float(data["at"]))
-            except (OSError, ValueError, KeyError, TypeError):
-                self.last[worker] = None
-        return self.last[worker]
 
-    def _run(self, facts: dict, summary: str, of: str) -> None:
-        try:
-            text, error, retry = make_digest(self.cfg, facts, summary)
-        except Exception as exc:  # noqa: BLE001 - the page shows it, and tries again later
-            text, error, retry = None, f"{type(exc).__name__}: {exc}", DIGEST_RETRY
-        digest = Digest(of, text, time.time()) if text else None
-        if digest is not None:
-            try:
-                self.folder.mkdir(parents=True, exist_ok=True)
-                write_atomic(self.folder / f"{facts['id']}.json", json.dumps(digest.__dict__))
-            except OSError as exc:
-                log.warning("%s: Could not keep the web page's short summary: %s", facts["label"], exc)
-        with self.lock:
-            self.running.discard(facts["id"])
-            if digest is not None:
-                self.last[facts["id"]] = digest
-            else:
-                self.failed[facts["id"]] = (time.monotonic() + retry.total_seconds(), error or "no answer")
-
-    def wait(self) -> None:
-        """Until no digest is being written (for tests)."""
-        while True:
-            with self.lock:
-                if not self.running:
-                    return
-            time.sleep(0.02)
-
-
-def make_digest(cfg: Config, facts: dict, summary: str) -> tuple[str | None, str | None, timedelta]:
-    """Ask an AI session, with the stage `digest`'s settings, for a short summary of a worker's Summary. Returns
-    (the text, None, _) or (None, why not, when to try again). It runs on a Claude account like vahtovik's other
-    sessions, without the reserve, and its cost counts in `vahtovik status`."""
-    state = State(cfg.db_path)
-    try:
-        settings = cfg.stage("digest")
-        waits = accounts.waits(cfg, state, False, settings.model)
-        if waits:
-            return None, f"waits for a Claude account: {waits}", DIGEST_WAIT
-        account = accounts.pick(cfg, state, False, settings.model) if cfg.claude.auth == "subscription" else None
-        workdir = cfg.data_dir / "gui"
-        workdir.mkdir(parents=True, exist_ok=True)
-        spec = SessionSpec(stage="digest", workdir=workdir, settings=settings, system_prompt=DIGEST_SYSTEM,
-                           mode="throwaway", scope=f"{facts['role']}/{facts['name']}", account=account, plain=True,
-                           env={"DISABLE_PROMPT_CACHING": "1"},  # it is asked once: a cache write costs more
-                           prompt=render("digest.md", name=facts["name"], role=facts["role"],
-                                         status=facts["status"], title=facts["title"], summary=summary))
-        result = account_moves.run_session(cfg, state, Claude(cfg), spec, cfg.runs_dir("gui"))
-        state.log_session(None, "digest", facts["role"], facts["name"], result)
-    finally:
-        state.close()
-    text = " ".join((result.text or "").split()).strip('"')
-    if not result.ok or not text:
-        log.warning("%s: Could not write the web page's short summary: %s", facts["label"],
-                    result.error or "no answer")
-        return None, result.error or "no answer", DIGEST_RETRY
-    log.info("%s: Wrote the web page's short summary in %s, $%.4f", facts["label"], duration(result.duration_s),
-             result.cost_usd)
-    return text[:DIGEST_SHOWN], None, DIGEST_RETRY
+def make_digest(cfg: Config, facts: dict, summary: str) -> summaries.Written:
+    """Ask an AI session for a short summary of a worker's Summary (summaries.write)."""
+    return summaries.write(cfg, facts, DIGEST_SYSTEM,
+                           render("digest.md", name=facts["name"], role=facts["role"], status=facts["status"],
+                                  title=facts["title"], summary=summary),
+                           "the web page's short summary")
 
 
 # Markdown, as workers write it in their Summaries
