@@ -97,3 +97,41 @@ def test_a_text_being_written_turns_and_shows_once_it_comes(project, monkeypatch
             await pilot.press("q")
 
     asyncio.run(run())
+
+
+def test_the_sign_swaps_at_each_read_green_while_all_is_well_and_red_when_reads_fail(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    workers.create(cfg, state, "r1", "lazy", "Lazy one", "person")
+    (cfg.data_dir / board.RUN_LOCK).write_text("run 0\n")  # a run started just now
+    monkeypatch.setattr(board, "_load", lambda: 0.1)
+    monkeypatch.setattr(summaries, "write", lambda *a: ("Text.", None, summaries.RETRY))
+    monkeypatch.setattr(board_app, "REFRESH", 0.2)
+
+    def top(app) -> str:
+        return _text(app.query_one("#limits").content, width=160)
+
+    def why(app) -> str:
+        shown = app.query_one("#health")
+        return _text(shown.content, width=160).strip() if shown.has_class("shown") else ""
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        async with app.run_test(size=(160, 30)) as pilot:
+            await _until(pilot, lambda: "●" in top(app))
+            assert "spent $0.00 in 24 hours · $0.00 in 30 days" in top(app)
+            assert app.health() == board.Health(board.WELL) and why(app) == ""
+            await _until(pilot, lambda: "○" in top(app))  # the next read swaps it
+            real = app.board.snapshot
+
+            def broken():
+                raise OSError("disk gone")
+
+            app.board.snapshot = broken
+            await _until(pilot, lambda: why(app) == "could not read: OSError: disk gone")
+            assert app.health().level == board.DOWN
+            app.board.snapshot = real
+            await _until(pilot, lambda: why(app) == "")
+            assert app.health() == board.Health(board.WELL)
+            await pilot.press("q")
+
+    asyncio.run(run())

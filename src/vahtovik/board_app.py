@@ -3,12 +3,13 @@
 The interface's own thread only draws. A thread of its own reads a snapshot every REFRESH seconds and asks for
 the AI texts it needs, which a pool of threads writes (board.Board). A timer every SPIN seconds turns the marks of
 the texts being written and shows the texts that have come: a worker's block is drawn again only when what it
-shows changed, and the list is built again only when a worker moved, came or went."""
+shows changed, and the list is built again only when a worker moved, came or went. The sign on the top line swaps
+at each good read, green while all is well (board.health), so a list that stopped shows a still sign."""
 
 from __future__ import annotations
 
 import colorsys
-from datetime import datetime
+import time
 
 from rich.console import Group as Lines
 from rich.console import RenderableType
@@ -27,6 +28,7 @@ SPIN = 0.15  # seconds between two frames of the marks
 SPINNER = "|/-\\"
 WHY_SHOWN = 80  # characters of why a text could not be written
 WIDTHS = {"name": 40, "role": 24, "when": 14}  # the most the columns of the name line take
+HEALTH_COLOURS = {board.WELL: "#3fb950", board.LATE: "#d9a21b", board.DOWN: "#e5534b"}  # green, orange, red
 STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "waiting": "bold #d9a21b",
                  "maintenance": "bold #e5534b", "failed": "bold #e5534b", "finished": "bold #3fb950"}
 
@@ -38,8 +40,11 @@ def colour(used: float, total: float) -> str:
     return f"bold #{round(red * 255):02x}{round(green * 255):02x}{round(blue * 255):02x}"
 
 
-def limits_line(limits: board.Limits | None, at: datetime | None, error: str | None = None) -> RenderableType:
-    """The top line: what the accounts that can take work have used of each limit, and the time of the data."""
+def limits_line(snapshot: board.Snapshot | None, health: board.Health | None = None,
+                beat: bool = False) -> RenderableType:
+    """The top line: what the accounts that can take work have used of each limit, the dollars spent, and on the
+    right the sign, in the colour of the health, and the time of the data."""
+    limits = snapshot.limits if snapshot else None
     left = Line("used  ", style="dim")
     if limits is None:
         left.append("no Claude accounts", style="dim")
@@ -50,14 +55,25 @@ def limits_line(limits: board.Limits | None, at: datetime | None, error: str | N
             left.append(" · ", style="dim")
         left.append(f"{round(limit.used)}/{round(limit.total)}%", style=colour(limit.used, limit.total))
         left.append(f" {limit.label}")
-    right = Line(f"{at.astimezone():%H:%M:%S}" if at else "", style="dim")
-    if error:
-        right = Line(f"could not read: {error}  ", style="bold #e5534b") + right
+    if snapshot is not None:
+        left.append("   spent ", style="dim")
+        left.append(f"${snapshot.spent[0]:.2f}", style="bold")
+        left.append(" in 24 hours · ", style="dim")
+        left.append(f"${snapshot.spent[1]:.2f}", style="bold")
+        left.append(" in 30 days", style="dim")
+    level = health.level if health else board.WELL
+    sign = Line("●" if beat else "○", style=f"bold {HEALTH_COLOURS[level]}")
+    clock = Line(f" {snapshot.at.astimezone():%H:%M:%S}" if snapshot else "", style="dim")
     grid = Table.grid(expand=True)
     grid.add_column(ratio=1)
     grid.add_column(justify="right", no_wrap=True)
-    grid.add_row(left, right)
+    grid.add_row(left, Line(" ") + sign + clock)
     return grid
+
+
+def health_line(health: board.Health) -> RenderableType:
+    """Why the sign is orange or red, the worst first."""
+    return Line(" · ".join(health.reasons), style=f"bold {HEALTH_COLOURS[health.level]}")
 
 
 def accounts_table(limits: board.Limits | None) -> RenderableType:
@@ -167,6 +183,8 @@ class BoardApp(App):
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     LimitsLine { height: auto; padding: 0 1; }
+    #health { height: auto; padding: 0 1; display: none; text-align: right; }
+    #health.shown { display: block; }
     #accounts { height: auto; padding: 0 1 0 3; display: none; }
     #accounts.shown { display: block; }
     #list { height: 1fr; }
@@ -191,12 +209,17 @@ class BoardApp(App):
         self.blocks: dict[str, WorkerBlock] = {}
         self.widths: dict[str, int] = {}
         self.reading = False
-        self.error: str | None = None
+        self.error: str | None = None  # why the last read failed; None after a good one
+        self.read_at: float | None = None  # time.monotonic() of the last good read
+        self.read_took: float | None = None  # how many seconds it took
+        self.beat = False  # the sign: it swaps at each good read
+        self.top: tuple | None = None  # what the top line shows, to draw it again only when that changed
         self.old_open = False
         self.frame = 0
 
     def compose(self) -> ComposeResult:
-        yield LimitsLine(limits_line(None, None), id="limits")
+        yield LimitsLine(limits_line(None), id="limits")
+        yield Static("", id="health")
         yield Static("", id="accounts")
         with VerticalScroll(id="list"):
             yield Static("reading...", id="empty")
@@ -220,9 +243,11 @@ class BoardApp(App):
 
     def _read(self) -> None:
         try:
+            started = time.monotonic()
             snapshot = self.board.snapshot()
+            took = time.monotonic() - started
             self.board.ask(snapshot)
-            self.call_from_thread(self.show, snapshot)
+            self.call_from_thread(self.show, snapshot, took)
         except Exception as exc:  # noqa: BLE001 - it shows at the top, and the next read tries again
             self.call_from_thread(self.show_error, f"{type(exc).__name__}: {exc}")
         finally:
@@ -234,15 +259,26 @@ class BoardApp(App):
         self.error = error
         self._draw_limits()
 
-    async def show(self, snapshot: board.Snapshot) -> None:
+    async def show(self, snapshot: board.Snapshot, took: float = 0.0) -> None:
         self.snapshot, self.error = snapshot, None
+        self.read_at, self.read_took, self.beat = time.monotonic(), took, not self.beat
         self._draw_limits()
         await self._draw_list()
 
+    def health(self) -> board.Health:
+        read_ago = time.monotonic() - self.read_at if self.read_at is not None else None
+        return board.health(self.snapshot, read_ago, self.read_took, self.error, self.board.oldest_wait())
+
     def _draw_limits(self) -> None:
-        snapshot = self.snapshot
-        self.query_one("#limits", LimitsLine).update(
-            limits_line(snapshot.limits if snapshot else None, snapshot.at if snapshot else None, self.error))
+        """Draw the top line and the accounts' table, when what they show changed."""
+        snapshot, health = self.snapshot, self.health()
+        top = (snapshot, health, self.beat)
+        if top == self.top:
+            return
+        self.top = top
+        self.query_one("#limits", LimitsLine).update(limits_line(snapshot, health, self.beat))
+        self.query_one("#health", Static).update(health_line(health))
+        self.query_one("#health", Static).set_class(bool(health.reasons), "shown")
         self.query_one("#accounts", Static).update(accounts_table(snapshot.limits if snapshot else None))
 
     async def _draw_list(self) -> None:
@@ -294,6 +330,7 @@ class BoardApp(App):
     def spin(self) -> None:
         """Turn the marks of the texts being written, and draw the texts that have just come."""
         self.frame += 1
+        self._draw_limits()  # the sign turns orange or red when reads stop coming
         for worker in self._shown():  # each one only if what it shows changed
             self._draw_worker(worker)
 
