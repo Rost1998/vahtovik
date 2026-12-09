@@ -452,6 +452,17 @@ By default the page listens only on this machine, so it has no password. To open
 `vahtovik board` shows the workers as a full-screen list in the terminal, until you press `q`. It works in any common terminal, over Secure Shell, and in tmux (with `set -g mouse on` for the mouse).
 
 - The top line shows what the Claude accounts have used of each usage limit, such as `77/200% 5-hour · 148/200% weekly`: the sum over the accounts that can take work, of 100% each. Each number is coloured green to red by the share used. `a`, or a click on the line, unfolds each account's own numbers; a muted account, an account without a token and an account without fresh numbers are marked, and not counted.
+- The top line also says what all sessions cost in the last 24 hours and 30 days, such as `spent $1.23 in 24 hours · $45.60 in 30 days`: the `all` row of `vahtovik status`, workers and every other session. As there, a worker window's cost counts once the window ends, and the list shows what the runs recorded.
+- At the right end of the top line, before the time of the data, a sign swaps between `●` and `○` at each read of the data, every 2 seconds: while it swaps, the list is alive. It is green while all is well, and turns orange or red, with why on a line under it, the worst first, when:
+
+  | Check | orange | red |
+  |---|---|---|
+  | the list's data: since its last good read | over 5 seconds, or a read took over 1 second | over 15 seconds, or the last read failed |
+  | vahtovik's runs: since the last run started (each run writes `data/.run.lock` at its start, also one that finds nothing to do) | over 3 periods of the run timer | over 10 periods, or no run yet |
+  | the machine: its 1-minute load average per processor | over 1.5 | over 3 |
+  | AI texts: the longest wait for a turn | over 60 seconds | |
+
+  The period of the run timer is the one `vahtovik install-timer` set for this folder, or 1 minute without such a timer. A long run, during which the next runs are skipped, also turns the sign orange, then red.
 - The workers are in groups: `needs a person` (`waiting`, `maintenance`, `failed`), `running · background` (with `idle` ones at the end), `scheduled` (the soonest first), `finished`, and, folded, the ones that finished more than 24 hours ago; `f`, or a click on that group's title, unfolds them. Inside a group, the most recently changed first. Archived workers are left out.
 - Each worker has three lines:
   - its name, role, status (for a scheduled worker, the time left until its turn, such as `in 2h 15m`), and the model and effort its next session starts with;
@@ -527,7 +538,7 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 | `log [TEXT] [-n N] [-f]` | the last N journal lines (default 40, 0 for all) that contain TEXT; `-f` keeps showing new lines |
 | `status [--role R] [-v] [--all]` | a table of the pollers, with their schedules and the time left until a run monitors their next source; a table of the workers by role: status, parent, processed artifacts and cost in the last 24 hours and 30 days, the totals per role and for all, and undelivered messages; then the input channels and their messages; the Claude accounts, their priority, which sessions use each, and their usage limits; and the cost of worker, monitoring, input and watchdog sessions in the same periods, and in total. It leaves out the workers that finished more than 24 hours ago and says how many; the totals count them, and `--all` shows them. `-v` gives all details as text instead |
 | `gui [--host 127.0.0.1] [--port 8765]` | serve a web page of the workers: a card per worker, in rows by status, the ones that finished more than 24 hours ago in a drop-down list, and a page of details per worker; it only shows, and extensions add your own information (see Web page) |
-| `board` | show a list of the workers in this terminal: the usage limits, then the workers in groups by status, each with its name line, its description and what it is doing now; it only shows (see Terminal list) |
+| `board` | show a list of the workers in this terminal: the usage limits, the dollars spent in 24 hours and 30 days, and a sign that says whether the list and vahtovik work; then the workers in groups by status, each with its name line, its description and what it is doing now; it only shows (see Terminal list) |
 | `install-timer [--every 1m]` | start vahtovik periodically with a systemd user timer |
 | `uninstall-timer` | remove that timer |
 | `check` | validate the config, the knowledge layer, the skills and credentials of roles, sources and channels, `claude`, the Claude accounts (who each is logged in as, its token, its link to the shared conversations, its trust of the project folder), and tmux |
