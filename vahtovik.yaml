@@ -13,7 +13,7 @@ claude:
     # worker: {effort: xhigh} # worker sessions are interactive: max_budget_usd does not apply to them
     watchdog: {model: sonnet, effort: medium, max_budget_usd: 1.00}
     # input: {model: opus, effort: xhigh}   # the default: answers your messages from channels with `input`
-    # digest: {model: haiku, effort: low, max_budget_usd: 0.10}   # the default: the web page's short summaries
+    # digest: {model: haiku, effort: low, max_budget_usd: 0.10}   # the default: the short texts of the web page and the terminal list
   parallel_turns: 5           # the most worker turns that work at once; the rest start at a later run
 
 tmux:                         # workers run in windows of this tmux session; `vahtovik open` shows you one

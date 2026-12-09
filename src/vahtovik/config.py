@@ -19,7 +19,7 @@ OWN_CREDENTIALS = "vahtovik"  # knowledge/credentials/vahtovik.env: the secrets 
 STAGES = ("monitor", "worker", "watchdog", "input", "digest")
 STAGE_DEFAULTS = {  # over the claude model and effort, under its stages
     "input": {"model": "opus", "effort": "xhigh"},
-    "digest": {"model": "haiku", "effort": "low", "max_budget_usd": 0.10},  # the web page's short summaries
+    "digest": {"model": "haiku", "effort": "low", "max_budget_usd": 0.10},  # short texts of the web page and the list
 }
 SCAN_MODES = ("ai", "script")  # who collects a source's items: an AI session, or the source skill's scan script
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what `claude --effort` takes
