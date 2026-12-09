@@ -11,6 +11,7 @@ import logging
 import os
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import jsonschema
@@ -188,6 +189,71 @@ def finished_long_ago(row) -> bool:
     the web page puts it in its drop-down list."""
     since = utc_iso(datetime.now(timezone.utc) - FINISHED_SHOWN)
     return row["status"] == "finished" and (row["status_at"] or row["updated_at"]) < since
+
+
+@dataclass(frozen=True)
+class Fact:
+    """A fact about a worker for people, as `vahtovik gui` and `vahtovik board` show it."""
+    label: str
+    text: str  # plain text; lines apart by newlines
+    workers: tuple[str, ...] = ()  # the ids of the workers it names, which the text lists as "name (status)"
+
+
+def facts(cfg: Config, state: State, row) -> list[Fact]:
+    """All that vahtovik knows about a worker, a fact with nothing to say left out."""
+    found = [Fact("Doing", doing(state, row))]
+    status = status_with_reason(row)
+    if row["status_at"]:
+        status += f", since {human(datetime.fromisoformat(row['status_at']))}"
+    found.append(Fact("Status", status))
+    if row["archived_at"]:
+        found.append(Fact("Archived", f"{human(datetime.fromisoformat(row['archived_at']))}: "
+                                      f"{row['archive_reason']}"))
+    if row["merged_into"]:
+        found.append(_workers_fact(state, "Merged into", [row["merged_into"]]))
+    questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
+    if questions:
+        found.append(Fact("Questions", "\n".join(questions)))
+    if row["scheduled_at"]:
+        found.append(Fact("Next turn", f"{human(datetime.fromisoformat(row['scheduled_at']))}"
+                                       + (f": {row['scheduled_reason']}" if row["scheduled_reason"] else "")))
+    turn = state.latest_turn(row["id"])
+    if turn:
+        how = "not finished" if not turn["finished_at"] else ("finished" if turn["ok"] else f"failed: {turn['error']}")
+        about = (f"{plural(len(json.loads(turn['artifact_ids'] or '[]')), 'artifact')}, "
+                 f"{plural(len(json.loads(turn['message_ids'] or '[]')), 'message')}"
+                 + (", scheduled" if turn["scheduled_for"] else ""))
+        found.append(Fact("Turn", f"started {human(datetime.fromisoformat(turn['started_at']))}, for {about}, {how}"))
+    try:
+        found.append(Fact("Model", settings_text(cfg, state, row)))
+    except Exception:  # noqa: BLE001 - its role is gone, or the account choice would write: leave it out
+        pass
+    found.append(Fact("Spawned", f"by {workers.describe_spawner(state, row['spawned_by'])} on "
+                                 f"{human(datetime.fromisoformat(row['created_at']))}"))
+    if row["parent"]:
+        found.append(_workers_fact(state, "Parent", [row["parent"]]))
+    for label, rows in (("Children", state.children(row["id"])), ("Watches", state.watched(row["id"])),
+                        ("Watched by", state.watchers(row["id"]))):
+        if rows:
+            found.append(_workers_fact(state, label, [r["id"] for r in rows]))
+    messages = state.inbox_counts(row["id"])
+    if messages:
+        found.append(Fact("Messages", ", ".join(f"{n} {s}" for s, n in sorted(messages.items()))))
+    window = state.window_record(row["id"])
+    session = row["session_id"] or "none yet"
+    if window and window["account"]:
+        session += f" · Claude account {window['account']}"
+    found.append(Fact("Session", session))
+    found.append(Fact("Folder", str(workers.folder(cfg, row))))
+    return found
+
+
+def _workers_fact(state: State, label: str, ids: list[str]) -> Fact:
+    names = []
+    for worker_id in ids:
+        other = state.worker(worker_id)
+        names.append(f"{workers.name(other)} ({other['status']})" if other else worker_id)
+    return Fact(label, ", ".join(names), tuple(ids))
 
 
 def doing(state: State, row) -> str:

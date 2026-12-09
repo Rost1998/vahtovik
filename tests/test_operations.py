@@ -253,3 +253,18 @@ def test_archive_frees_the_key_and_hides_the_worker(project):
         workers.resolve(cfg, state, row["id"])
     give(project, artifact("a2", "g"))  # the key is free: a new worker
     assert state.active_worker("r1", "g")["id"] != row["id"]
+
+
+def test_the_facts_of_a_worker_are_plain_text_with_the_ids_of_the_workers_they_name(project):
+    from test_gui import _workers
+
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
+    asks, busy = made["asks"], made["busy"]
+    facts = {f.label: f for f in operations.facts(cfg, state, asks)}
+    assert list(facts)[:2] == ["Doing", "Status"]
+    assert facts["Questions"].text == "Which chat?\nWhen?"
+    assert facts["Parent"] == operations.Fact("Parent", f"{workers.name(busy)} (running)", (busy["id"],))
+    assert facts["Folder"].text == str(workers.folder(cfg, asks)) and facts["Session"].text == "none yet"
+    children = {f.label: f for f in operations.facts(cfg, state, busy)}["Children"]
+    assert children.workers == (asks["id"],) and children.text == f"{workers.name(asks)} (waiting)"

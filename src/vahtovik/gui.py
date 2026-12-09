@@ -474,57 +474,9 @@ def _summary(row, summary: str, digests: Digests | None) -> str:
 
 
 def _facts(cfg: Config, state: State, row) -> list[tuple[str, str]]:
-    """The worker's facts as (label, HTML) pairs; a fact with nothing to say is left out."""
-    facts = [("Doing", escape(operations.doing(state, row)))]
-    status = operations.status_with_reason(row)
-    if row["status_at"]:
-        status += f", since {human(datetime.fromisoformat(row['status_at']))}"
-    facts.append(("Status", escape(status)))
-    if row["archived_at"]:
-        facts.append(("Archived", escape(f"{human(datetime.fromisoformat(row['archived_at']))}: "
-                                         f"{row['archive_reason']}")))
-    if row["merged_into"]:
-        facts.append(("Merged into", _worker_link(state, row["merged_into"])))
-    questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
-    if questions:
-        facts.append(("Questions", "<br>".join(escape(q) for q in questions)))
-    if row["scheduled_at"]:
-        facts.append(("Next turn", escape(f"{human(datetime.fromisoformat(row['scheduled_at']))}"
-                                          + (f": {row['scheduled_reason']}" if row["scheduled_reason"] else ""))))
-    turn = state.latest_turn(row["id"])
-    if turn:
-        how = "not finished" if not turn["finished_at"] else ("finished" if turn["ok"] else f"failed: {turn['error']}")
-        about = (f"{plural(len(json.loads(turn['artifact_ids'] or '[]')), 'artifact')}, "
-                 f"{plural(len(json.loads(turn['message_ids'] or '[]')), 'message')}"
-                 + (", scheduled" if turn["scheduled_for"] else ""))
-        facts.append(("Turn", escape(f"started {human(datetime.fromisoformat(turn['started_at']))}, for {about}, "
-                                     f"{how}")))
-    try:
-        facts.append(("Model", escape(operations.settings_text(cfg, state, row))))
-    except Exception:  # noqa: BLE001 - its role is gone, or the account choice would write: leave it out
-        pass
-    facts.append(("Spawned", escape(f"by {workers.describe_spawner(state, row['spawned_by'])} on "
-                                    f"{human(datetime.fromisoformat(row['created_at']))}")))
-    if row["parent"]:
-        facts.append(("Parent", _worker_link(state, row["parent"])))
-    children = state.children(row["id"])
-    if children:
-        facts.append(("Children", ", ".join(_worker_link(state, c["id"], c) for c in children)))
-    watched, watchers = state.watched(row["id"]), state.watchers(row["id"])
-    if watched:
-        facts.append(("Watches", ", ".join(_worker_link(state, w["id"], w) for w in watched)))
-    if watchers:
-        facts.append(("Watched by", ", ".join(_worker_link(state, w["id"], w) for w in watchers)))
-    messages = state.inbox_counts(row["id"])
-    if messages:
-        facts.append(("Messages", escape(", ".join(f"{n} {s}" for s, n in sorted(messages.items())))))
-    window = state.window_record(row["id"])
-    session = row["session_id"] or "none yet"
-    if window and window["account"]:
-        session += f" · Claude account {window['account']}"
-    facts.append(("Session", escape(session)))
-    facts.append(("Folder", escape(str(workers.folder(cfg, row)))))
-    return facts
+    """The worker's facts (operations.facts) as (label, HTML) pairs, with links to the workers they name."""
+    return [(f.label, ", ".join(_worker_link(state, w) for w in f.workers) if f.workers
+             else escape(f.text).replace("\n", "<br>")) for f in operations.facts(cfg, state, row)]
 
 
 def _worker_link(state: State, worker_id: str, row=None) -> str:
