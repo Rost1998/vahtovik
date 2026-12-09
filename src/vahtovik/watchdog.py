@@ -208,13 +208,13 @@ def _facts(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Sessi
     return text + f"\n\nThe end of the conversation:\n\n```text\n{conversation_tail(path)}\n```"
 
 
-def conversation_tail(path: Path | None, entries: int = 30, width: int = 400) -> str:
+def conversation_tail(path: Path | None, entries: int = 30, width: int = 400, lines_read: int = 500) -> str:
     """The last messages of a Claude Code conversation file, one short line each. It reads only the end of the
-    file, which grows to many megabytes."""
+    file, which grows to many megabytes: its last `lines_read` lines."""
     if path is None:
         return "(no conversation file)"
     lines = []
-    for raw in last_lines(path, 500):
+    for raw in last_lines(path, lines_read):
         try:
             item = json.loads(raw)
         except json.JSONDecodeError:

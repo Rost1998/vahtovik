@@ -1,0 +1,232 @@
+import json
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+from test_gui import FABLE, FIVE_HOUR, WEEKLY, _usage, _workers
+
+from vahtovik import accounts, board, context_file, summaries, workers
+from vahtovik.util import utc_iso
+
+
+def _conversation(cfg, state, row, *entries: dict, session: str | None = None) -> str:
+    """Give the worker a session with a conversation file of these entries. Returns the file's path."""
+    session = session or f"session-{row['id']}"
+    state.execute("UPDATE workers SET session_id = ? WHERE id = ?", session, row["id"])
+    path = accounts.conversations(cfg) / "project" / f"{session}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return str(path)
+
+
+def _step(text: str, at: str = "2026-12-09T10:00:00Z") -> dict:
+    return {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def _turn_ended(state, row) -> None:
+    state.execute("INSERT INTO turns (id, worker, started_at, finished_at, ok) VALUES (?, ?, ?, ?, 1)",
+                  f"t-{row['id']}", row["id"], utc_iso(), utc_iso())
+
+
+def _by_name(snapshot) -> dict:
+    return {w.name.split("-", 1)[1]: w for g in snapshot.groups for w in g.workers}
+
+
+def test_the_groups_their_order_and_what_each_worker_does(project):
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
+    state.set_status(made["fresh"]["id"], "finished")  # now: the most recently changed of its group
+    state.set_summary(made["fresh"]["id"], "Released 0.14.0.")
+    broken = workers.create(cfg, state, "r1", "broken", "Broken one", "person")
+    state.set_status(broken["id"], "maintenance", "a screen that is not on the known list: a login screen")
+    for minutes, row in enumerate([broken, made["bg"], made["busy"], made["fresh"], made["asks"], made["lazy"]]):
+        state.execute("UPDATE workers SET updated_at = ? WHERE id = ?",  # the most recently changed first
+                      utc_iso(datetime.now(timezone.utc) - timedelta(minutes=minutes)), row["id"])
+    snapshot = board.Board(cfg).snapshot()
+    assert [(g.title, [w.name.split("-", 1)[1] for w in g.workers], g.old) for g in snapshot.groups] == [
+        ("needs a person", ["broken", "asks"], False),
+        ("running · background", ["bg", "busy", "lazy"], False),
+        ("scheduled", ["later"], False),
+        ("finished", ["fresh"], False),
+        (board.OLD, ["old"], True),
+    ]
+    found = _by_name(snapshot)
+    assert found["broken"].doing == "a screen that is not on the known list: a login screen"
+    assert found["asks"].doing == "waiting for a person's answer: Which chat? · When?"
+    assert found["later"].doing == "check the release" and found["later"].when == "in 1h"
+    assert found["fresh"].doing == "Released 0.14.0."
+    assert found["lazy"].doing == "(no turn has ended yet)" and found["lazy"].when == "idle"
+    assert found["busy"].live and found["busy"].doing == "starting" and found["busy"].conversation is None
+    assert found["bg"].live and found["bg"].doing == "waits for: waits for the test run"
+    assert not found["old"].live and found["busy"].model == "opus · xhigh"
+
+
+def test_a_live_worker_shows_the_last_step_of_its_conversation(project):
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    state.prompt_submitted(row["id"])
+    path = _conversation(cfg, state, row, _step("Starting the build."), {
+        "type": "assistant", "timestamp": "2026-12-09T10:00:01Z", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "make"}}]}}, {"type": "mode"})
+    the_board = board.Board(cfg)
+    worker = _by_name(the_board.snapshot())["busy"]
+    assert worker.doing == '[runs Bash] {"command": "make"}' and worker.conversation == path and worker.seen
+    assert the_board.doing_now(worker) == board.Text('[runs Bash] {"command": "make"}', "")
+
+
+def test_descriptions_are_written_once_and_once_more_after_the_first_turn(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
+    asked = []
+
+    def write(cfg, facts, system, prompt, what):
+        asked.append((facts["name"], prompt))
+        return f"Describes {facts['name']}.", None, summaries.RETRY
+
+    monkeypatch.setattr(summaries, "write", write)
+    the_board = board.Board(cfg)
+    snapshot = the_board.snapshot()
+    the_board.ask(snapshot)
+    the_board.pool.shutdown(wait=True)
+    names = {name for name, _ in asked}
+    assert workers.name(made["old"]) not in names and len(names) == len(asked) == 6  # no AI for the old ones
+    lazy = _by_name(snapshot)["lazy"]
+    assert the_board.description(lazy).text == f"Describes {lazy.name}."
+    assert "(none yet)" in dict(asked)[lazy.name]  # no Summary before its first turn ended
+
+    asked.clear()
+    the_board = board.Board(cfg)  # as after a restart: kept in files, nothing asked again
+    the_board.ask(the_board.snapshot())
+    the_board.pool.shutdown(wait=True)
+    assert asked == []
+
+    _turn_ended(state, made["lazy"])
+    context_file.replace_section(workers.context_md(cfg, made["lazy"]), "Summary", "Works on kmod-lve 2.1.14.")
+    the_board = board.Board(cfg)
+    the_board.ask(the_board.snapshot())
+    the_board.pool.shutdown(wait=True)
+    assert [name for name, _ in asked] == [lazy.name] and "Works on kmod-lve 2.1.14." in asked[0][1]
+    asked.clear()
+    the_board = board.Board(cfg)
+    the_board.ask(the_board.snapshot())
+    the_board.pool.shutdown(wait=True)
+    assert asked == []  # never a third time
+
+
+def test_the_sessions_get_the_worker_and_its_conversation(project, monkeypatch):
+    monkeypatch.setattr(board, "AT_ONCE", 1)  # one after the other: the description first
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Release kmod-lve", "person")
+    state.prompt_submitted(row["id"])
+    state.execute("INSERT INTO inbox (worker, sender, text, status, created_at) VALUES (?, 'person', ?, 'new', ?)",
+                  row["id"], "Release kmod-lve 2.1.14 to beta.", utc_iso())
+    _conversation(cfg, state, row, _step("Building the packages for el9."))
+    project.queue({"mode": "print", "result": "Releases kmod-lve 2.1.14 to beta."},
+                  {"mode": "print", "result": "Builds the packages for el9."})
+    the_board = board.Board(cfg)
+    worker = _by_name(the_board.snapshot())["busy"]
+    the_board.ask(board.Snapshot(datetime.now(timezone.utc), None, (board.Group("g", (worker,)),)))
+    the_board.pool.shutdown(wait=True)
+    description, now = project.calls()
+    assert "Answer with 1 or 2 plain sentences, 35 words" in description["args"][
+        description["args"].index("--system-prompt") + 1]
+    assert "Release kmod-lve 2.1.14 to beta." in description["prompt"] and "Title: Release kmod-lve" in \
+        description["prompt"]
+    assert '"Doing now" line' in now["args"][now["args"].index("--system-prompt") + 1]
+    assert "assistant: Building the packages for el9." in now["prompt"] and "status running" in now["prompt"]
+    assert the_board.description(worker).text == "Releases kmod-lve 2.1.14 to beta."
+    assert the_board.doing_now(worker).text == "Builds the packages for el9." and the_board.doing_now(worker).at
+    assert {r["stage"] for r in state.rows("SELECT stage FROM sessions")} == {"digest"}
+
+
+def test_doing_now_again_only_when_the_conversation_changed_and_not_too_often(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    state.prompt_submitted(row["id"])
+    path = _conversation(cfg, state, row, _step("One."))
+    nows = []
+
+    def write(cfg, facts, system, prompt, what):
+        if "Doing now" in system:
+            nows.append(prompt)
+        return "Text.", None, summaries.RETRY
+
+    monkeypatch.setattr(summaries, "write", write)
+    the_board = board.Board(cfg)
+
+    def tick():
+        the_board.ask(the_board.snapshot())
+        the_board.now.wait()
+        the_board.descriptions.wait()
+
+    tick()
+    tick()
+    assert len(nows) == 1  # the conversation did not change
+    with open(path, "a") as handle:
+        handle.write(json.dumps(_step("Two.")) + "\n")
+    tick()
+    assert len(nows) == 1  # it changed, but the last line is younger than NOW_AGAIN
+    monkeypatch.setattr(board, "NOW_AGAIN", timedelta(0))
+    tick()
+    assert len(nows) == 2 and "Two." in nows[-1]
+
+
+def test_never_more_than_three_sessions_at_once(project, monkeypatch):
+    cfg, state, _claude = project.load()
+    for n in range(6):
+        row = workers.create(cfg, state, "r1", f"w{n}", f"Worker {n}", "person")
+        state.prompt_submitted(row["id"])
+        _conversation(cfg, state, row, _step(f"Step {n}."))
+    lock, gate, running, most, done = threading.Lock(), threading.Event(), [0], [0], []
+
+    def write(cfg, facts, system, prompt, what):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        gate.wait(5)
+        with lock:
+            running[0] -= 1
+            done.append(1)
+        return "Text.", None, summaries.RETRY
+
+    monkeypatch.setattr(summaries, "write", write)
+    the_board = board.Board(cfg)
+    snapshot = the_board.snapshot()
+    the_board.ask(snapshot)
+    deadline = time.monotonic() + 5
+    while running[0] < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    progress = [the_board.description(w).progress for g in snapshot.groups for w in g.workers]
+    assert progress.count("running") == 3 and progress.count("queued") == 3
+    gate.set()
+    the_board.pool.shutdown(wait=True)
+    assert most[0] == 3 and len(done) == 12  # six descriptions and six doing-now lines
+
+
+def test_the_limits_count_the_accounts_that_can_take_work(project):
+    for name in ("work", "spare", "old"):
+        project.account(name)
+    project.account("gone", token=None)
+    cfg, state, _claude = project.load()
+    passed = utc_iso(datetime.now(timezone.utc) - timedelta(hours=1))  # reset since the check: nothing used
+    _usage(state, "main", (*FIVE_HOUR, 90, None), (*WEEKLY, 57, None), (*FABLE, 20, None))
+    _usage(state, "work", (*FIVE_HOUR, 40, passed), (*WEEKLY, 20, None))
+    _usage(state, "spare", (*FIVE_HOUR, 25, None), (*WEEKLY, 10, None))
+    _usage(state, "old", (*FIVE_HOUR, 5, None), hours_ago=5)  # too old to count
+    accounts.set_muted(state, "spare", True)
+    limits = board.Board(cfg).snapshot().limits
+    assert limits.line == (board.Limit("5-hour", 90, 200), board.Limit("weekly", 77, 200),
+                           board.Limit("weekly Fable", 20, 100))
+    table = {a.name: a for a in limits.accounts}
+    assert list(table) == ["gone", "main", "old", "spare", "work"]
+    assert table["main"].used == (("5-hour", 90), ("weekly", 57), ("weekly Fable", 20)) and table["main"].note == ""
+    assert table["spare"].note == "muted" and table["spare"].used == (("5-hour", 25), ("weekly", 10))
+    assert (table["old"].note, table["old"].used) == ("no usage numbers", None)
+    assert table["gone"].note == "no token" and table["work"].used == (("5-hour", 0), ("weekly", 20))
+
+
+def test_short_times():
+    assert [board.span(s) for s in (10, 60, 2700, 3600, 8100, 86400, 97200)] == \
+        ["1m", "1m", "45m", "1h", "2h 15m", "1d", "1d 3h"]
+    assert [board.ago(100 - s, 100) for s in (0, 12, 125, 7300, 200000)] == \
+        ["0 s ago", "12 s ago", "2 min ago", "2 h ago", "2 d ago"]
