@@ -72,7 +72,7 @@ def test_a_live_worker_shows_the_last_step_of_its_conversation(project):
     the_board = board.Board(cfg)
     worker = _by_name(the_board.snapshot())["busy"]
     assert worker.doing == '[runs Bash] {"command": "make"}' and worker.conversation == path and worker.seen
-    assert the_board.doing_now(worker) == board.Text('[runs Bash] {"command": "make"}', "")
+    assert the_board.currently(worker) == board.Text('[runs Bash] {"command": "make"}', "")
 
 
 def test_descriptions_are_written_once_and_once_more_after_the_first_turn(project, monkeypatch):
@@ -133,14 +133,14 @@ def test_the_sessions_get_the_worker_and_its_conversation(project, monkeypatch):
         description["args"].index("--system-prompt") + 1]
     assert "Release kmod-lve 2.1.14 to beta." in description["prompt"] and "Title: Release kmod-lve" in \
         description["prompt"]
-    assert '"Doing now" line' in now["args"][now["args"].index("--system-prompt") + 1]
+    assert '"Currently" line' in now["args"][now["args"].index("--system-prompt") + 1]
     assert "assistant: Building the packages for el9." in now["prompt"] and "status running" in now["prompt"]
     assert the_board.description(worker).text == "Releases kmod-lve 2.1.14 to beta."
-    assert the_board.doing_now(worker).text == "Builds the packages for el9." and the_board.doing_now(worker).at
+    assert the_board.currently(worker).text == "Builds the packages for el9." and the_board.currently(worker).at
     assert {r["stage"] for r in state.rows("SELECT stage FROM sessions")} == {"digest"}
 
 
-def test_doing_now_again_only_when_the_conversation_changed_and_not_too_often(project, monkeypatch):
+def test_currently_again_only_when_the_conversation_changed_and_not_too_often(project, monkeypatch):
     cfg, state, _claude = project.load()
     row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
     state.prompt_submitted(row["id"])
@@ -148,7 +148,7 @@ def test_doing_now_again_only_when_the_conversation_changed_and_not_too_often(pr
     nows = []
 
     def write(cfg, facts, system, prompt, what):
-        if "Doing now" in system:
+        if "Currently" in system:
             nows.append(prompt)
         return "Text.", None, summaries.RETRY
 
@@ -201,7 +201,7 @@ def test_never_more_than_three_sessions_at_once(project, monkeypatch):
     assert progress.count("running") == 3 and progress.count("queued") == 3
     gate.set()
     the_board.pool.shutdown(wait=True)
-    assert most[0] == 3 and len(done) == 12  # six descriptions and six doing-now lines
+    assert most[0] == 3 and len(done) == 12  # six descriptions and six Currently lines
 
 
 def test_the_limits_count_the_accounts_that_can_take_work(project):
@@ -298,3 +298,37 @@ def test_the_health_of_the_list_and_of_vahtovik():
     assert check(wait=75) == (board.LATE, ["AI texts wait 1 min for their turn"])
     assert check(snap(load=2.0), read_ago=20) == (board.DOWN, ["no fresh data for 20 s",
                                                                "the machine is busy: load 2.0 per processor"])
+
+
+def test_a_worker_page_has_all_facts_and_artifacts(project):
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
+    asks = made["asks"]
+    state.add_artifact(asks["id"], "a1", "p1", "src-a", "First item", "https://example.com/a1", "poller",
+                       "processed", "a1.json")
+    state.add_artifact(asks["id"], "a2", "p1", "src-a", "Second item", None, "poller", "new", "a2.json")
+    page = board.Board(cfg).page(asks["id"])
+    assert page.worker.name == workers.name(asks) and page.worker.status == "waiting"
+    facts = {f.label: f.text for f in page.facts}
+    assert facts["Questions"] == "Which chat?\nWhen?" and facts["Parent"] == f"{workers.name(made['busy'])} (running)"
+    assert [a.title for a in page.artifacts] == ["Second item", "First item"]  # the newest first
+    assert page.artifacts[1].url == "https://example.com/a1" and page.artifacts[1].status == "processed"
+    assert board.Board(cfg).page("zzzzzz") is None
+
+
+def test_the_session_view_is_the_window_with_its_history_or_the_end_of_the_conversation(project, monkeypatch):
+    from vahtovik.tmux import Window
+
+    cfg, state, _claude = project.load()
+    row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
+    _conversation(cfg, state, row, _step("Building."), _step("Tested."))
+    the_board = board.Board(cfg)
+    worker = the_board.page(row["id"]).worker
+    view = the_board.screen(worker)
+    assert not view.live and view.text.splitlines()[-1].endswith("assistant: Tested.")
+    captured = []
+    monkeypatch.setattr(the_board.tmux, "window", lambda worker_id: Window("@7", worker_id, 0))
+    monkeypatch.setattr(the_board.tmux, "capture", lambda target, colours=False, history=0: (
+        captured.append((target, colours, history)) or "old line\n\x1b[1m> \x1b[0mready\n\n\n"))
+    assert the_board.screen(worker) == board.SessionView(True, "old line\n\x1b[1m> \x1b[0mready")
+    assert captured == [("@7", True, board.SCREEN_HISTORY)]

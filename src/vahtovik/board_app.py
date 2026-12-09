@@ -122,7 +122,7 @@ def worker_block(worker: board.Worker, description: board.Text, doing: board.Tex
     head.append(" │ ", style="dim")
     head.append(worker.model, style="dim")
     about = Line(description.text, style="" if description.at else "dim italic")
-    now_line = Line("Doing now: ", style="dim bold")
+    now_line = Line("Currently: ", style="dim bold")
     now_line.append(doing.text or "—")
     if doing.at:
         now_line.append(f"  {board.ago(doing.at, now)}", style="dim")
@@ -319,7 +319,7 @@ class BoardApp(App):
         block = self.blocks.get(worker.id)
         if block is None:
             return
-        description, doing = self.board.description(worker), self.board.doing_now(worker)
+        description, doing = self.board.description(worker), self.board.currently(worker)
         moving = "running" in (description.progress, doing.progress)
         age = board.ago(doing.at) if doing.at else ""
         shown = (worker, description, doing, age, self.frame % len(SPINNER) if moving else None, self.widths)

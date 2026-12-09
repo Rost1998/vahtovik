@@ -48,7 +48,7 @@ def test_the_list_shows_groups_workers_and_limits_and_takes_keys(project, monkey
             assert made["old"]["id"] not in blocks
             later = blocks[made["later"]["id"]]
             assert workers.name(made["later"]) in later and "│ r1" in later and "│ in 1h" in later
-            assert "opus · xhigh" in later and "Later one" in later and "Doing now: check the release" in later
+            assert "opus · xhigh" in later and "Later one" in later and "Currently: check the release" in later
             limits = _text(app.query_one("#limits").content)
             assert "used  25/100% 5-hour · 40/100% weekly" in limits
             assert not app.query_one("#accounts").has_class("shown")
@@ -88,7 +88,7 @@ def test_a_text_being_written_turns_and_shows_once_it_comes(project, monkeypatch
             await _until(pilot, lambda: app.blocks)
             await _until(pilot, lambda: any(c in _blocks(app)[row["id"]].splitlines()[1][:3] for c in "|/-\\"))
             block = _blocks(app)[row["id"]]
-            assert "Busy one" in block and "Doing now: Building." in block  # the title and the last step, until then
+            assert "Busy one" in block and "Currently: Building." in block  # the title and the last step, until then
             gate.set()
             await _until(pilot, lambda: "Builds the el9 packages." in _blocks(app)[row["id"]])
             await _until(pilot, lambda: "Releases kmod-lve 2.1.14." in _blocks(app)[row["id"]])

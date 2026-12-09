@@ -1,4 +1,4 @@
-# What a worker is doing now
+# What a worker is doing now: its "Currently" line
 
 Worker: $name, of the role $role, status $status
 Title: $title
@@ -10,4 +10,4 @@ The end of its conversation, the oldest first, in local time:
 $conversation
 </conversation>
 
-Write its "Doing now" line now.
+Write its "Currently" line now.
