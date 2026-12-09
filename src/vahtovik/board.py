@@ -48,6 +48,13 @@ AT_ONCE = 3  # AI sessions at once
 TAIL_ENTRIES = 30  # conversation entries a doing-now session gets
 SUMMARY_SHOWN = 30_000  # characters of the Summary a description session gets
 ARTIFACTS_SHOWN = 30
+# The sign of the top line: green while all is well; orange (LATE) or red (DOWN) when one of these goes past its line
+READ_LATE, READ_DOWN = 5.0, 15.0  # seconds since the list's last good read
+READ_SLOW = 1.0  # seconds one read took
+RUNS_LATE, RUNS_DOWN = 3, 10  # run timer periods since the last vahtovik run started
+LOAD_LATE, LOAD_DOWN = 1.5, 3.0  # the machine's 1-minute load average per processor
+WAIT_LATE = 60.0  # seconds an AI text waits for its turn
+WELL, LATE, DOWN = 0, 1, 2
 SPENT = (timedelta(days=1), timedelta(days=30))  # the periods of the dollars spent on the top line
 RUN_LOCK = ".run.lock"  # in the data folder: every run writes it at its start (cli.cmd_run)
 SUMMARY_PLACEHOLDER = "_Not processed yet._"  # what context.md's Summary says before a worker writes it
@@ -367,14 +374,55 @@ def span(seconds: float) -> str:
 
 def ago(at: float, now: float | None = None) -> str:
     """How long ago a text was written: "12 s ago", "3 min ago", "2 h ago"."""
-    seconds = max(0, round((now if now is not None else time.time()) - at))
+    return f"{amount((now if now is not None else time.time()) - at)} ago"
+
+
+def amount(seconds: float) -> str:
+    """A number of seconds for people: "12 s", "3 min", "2 h", "4 d"."""
+    seconds = max(0, round(seconds))
     if seconds < 60:
-        return f"{seconds} s ago"
+        return f"{seconds} s"
     if seconds < 3600:
-        return f"{seconds // 60} min ago"
+        return f"{seconds // 60} min"
     if seconds < 86400:
-        return f"{seconds // 3600} h ago"
-    return f"{seconds // 86400} d ago"
+        return f"{seconds // 3600} h"
+    return f"{seconds // 86400} d"
+
+
+@dataclass(frozen=True)
+class Health:
+    """How the list and vahtovik are doing: WELL, LATE or DOWN, and why, the worst first."""
+    level: int
+    reasons: tuple[str, ...] = ()
+
+
+def health(snapshot: Snapshot | None, read_ago: float | None, read_took: float | None, error: str | None,
+           wait: float | None, now: float | None = None) -> Health:
+    """The sign's level and reasons. `read_ago`: seconds since the list's last good read, None before its first;
+    `read_took`: how long that read took; `error`: why the read after it failed; `wait`: Board.oldest_wait."""
+    now = now if now is not None else time.time()
+    found: list[tuple[int, str]] = []
+    if error:
+        found.append((DOWN, f"could not read: {error}"))
+    if read_ago is not None and read_ago > READ_LATE:
+        found.append((DOWN if read_ago > READ_DOWN else LATE, f"no fresh data for {amount(read_ago)}"))
+    if read_took is not None and read_took > READ_SLOW:
+        found.append((LATE, f"a read took {read_took:.1f} s"))
+    if snapshot is not None:
+        if snapshot.last_run is None:
+            found.append((DOWN, "vahtovik has not run here yet"))
+        else:
+            periods = (now - snapshot.last_run) / snapshot.run_period.total_seconds()
+            if periods > RUNS_LATE:
+                found.append((DOWN if periods > RUNS_DOWN else LATE,
+                              f"the last vahtovik run started {ago(snapshot.last_run, now)}"))
+        if snapshot.load is not None and snapshot.load > LOAD_LATE:
+            found.append((DOWN if snapshot.load > LOAD_DOWN else LATE,
+                          f"the machine is busy: load {snapshot.load:.1f} per processor"))
+    if wait is not None and wait > WAIT_LATE:
+        found.append((LATE, f"AI texts wait {amount(wait)} for their turn"))
+    found.sort(key=lambda f: -f[0])  # stable: the order above among the same level
+    return Health(max((level for level, _ in found), default=WELL), tuple(reason for _, reason in found))
 
 
 def model_text(cfg: Config, state: State, row) -> str:

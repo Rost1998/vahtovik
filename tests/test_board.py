@@ -273,3 +273,28 @@ def test_the_run_period_comes_from_the_timer_of_this_folder(project, monkeypatch
     (folder / "vahtovik.service").write_text(timer.service_text(
         type("Other", (), {"root": other})(), "/usr/bin/uv", "/usr/bin"))
     assert timer.period(cfg) is None  # the timer runs another installation
+
+
+def test_the_health_of_the_list_and_of_vahtovik():
+    def snap(last_run=1000.0, load=0.2, period=timedelta(minutes=1)):
+        return board.Snapshot(datetime.now(timezone.utc), None, (), last_run=last_run, run_period=period, load=load)
+
+    def check(snapshot=None, read_ago=1.0, took=0.05, error=None, wait=None, now=1030.0):
+        found = board.health(snapshot if snapshot is not None else snap(), read_ago, took, error, wait, now)
+        return found.level, list(found.reasons)
+
+    assert check() == (board.WELL, [])
+    assert check(read_ago=None) == (board.WELL, [])  # before the first read
+    assert check(read_ago=7) == (board.LATE, ["no fresh data for 7 s"])
+    assert check(read_ago=20) == (board.DOWN, ["no fresh data for 20 s"])
+    assert check(took=1.5) == (board.LATE, ["a read took 1.5 s"])
+    assert check(error="OperationalError: database is locked")[0] == board.DOWN
+    assert check(now=1000 + 4 * 60) == (board.LATE, ["the last vahtovik run started 4 min ago"])
+    assert check(now=1000 + 11 * 60) == (board.DOWN, ["the last vahtovik run started 11 min ago"])
+    assert check(snap(period=timedelta(minutes=5)), now=1000 + 11 * 60) == (board.WELL, [])  # 2.2 periods
+    assert check(snap(last_run=None)) == (board.DOWN, ["vahtovik has not run here yet"])
+    assert check(snap(load=2.0)) == (board.LATE, ["the machine is busy: load 2.0 per processor"])
+    assert check(snap(load=3.5))[0] == board.DOWN
+    assert check(wait=75) == (board.LATE, ["AI texts wait 1 min for their turn"])
+    assert check(snap(load=2.0), read_ago=20) == (board.DOWN, ["no fresh data for 20 s",
+                                                               "the machine is busy: load 2.0 per processor"])
