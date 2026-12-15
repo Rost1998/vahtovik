@@ -14,6 +14,8 @@ plain values. The app calls it in a thread of its own every few seconds. Each wo
   watchdog's reason or the error of one in maintenance or failed, what a scheduled one waits for, the last turn's
   summary of a finished one, the task of an idle one.
 
+Under these, two watch lines: the workers it watches, and those that watch it.
+
 All AI sessions run in one pool of AT_ONCE threads: descriptions first, then the oldest Currently lines. The
 workers that finished more than a day ago get none."""
 
@@ -137,6 +139,14 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class Link:
+    """Another worker in a worker's watch lines."""
+    id: str
+    name: str
+    status: str
+
+
+@dataclass(frozen=True)
 class Worker:
     """A worker as the list shows it, without its AI texts."""
     id: str
@@ -154,6 +164,8 @@ class Worker:
     conversation: str | None = None  # its conversation file, for a live worker
     seen: tuple[int, int] | None = None  # the size and the modification time (ns) of that file
     folder: str = ""  # its folder, with its context.md
+    watching: tuple[Link, ...] = ()  # the workers it watches, in the order it began to
+    watched_by: tuple[Link, ...] = ()  # the workers that watch it, in the order they began to
 
 
 @dataclass(frozen=True)
@@ -246,6 +258,7 @@ class Board:
         now = datetime.now(timezone.utc)
         rows = state.workers(None if self.cfg.scope is None else self.cfg.scope)
         ended = {r["worker"] for r in state.rows("SELECT DISTINCT worker FROM turns WHERE finished_at IS NOT NULL")}
+        links = watch_links(state, rows if self.cfg.scope is None else state.workers())
         groups = []
         for title, _statuses in GROUPS:
             members = [r for r in rows if group_of(r) == title]
@@ -254,10 +267,10 @@ class Board:
             elif title == "running · background":
                 members.sort(key=lambda r: r["status"] == "idle")  # stable: the most recently changed first
             if members:
-                groups.append(Group(title, tuple(self._worker(state, r, ended, now, True) for r in members)))
+                groups.append(Group(title, tuple(self._worker(state, r, ended, now, True, links) for r in members)))
         old = [r for r in rows if group_of(r) == OLD]
         if old:
-            groups.append(Group(OLD, tuple(self._worker(state, r, ended, now, False) for r in old), old=True))
+            groups.append(Group(OLD, tuple(self._worker(state, r, ended, now, False, links) for r in old), old=True))
         spent = tuple(costs.spent(state, utc_iso(now - span)) for span in SPENT)
         return Snapshot(now, limits(self.cfg, state, now), tuple(groups), spent, self._last_run(),
                         self._run_period(), _load())
@@ -370,8 +383,10 @@ class Board:
         waits = [w for w in (self.descriptions.oldest_wait(), self.now.oldest_wait()) if w is not None]
         return max(waits) if waits else None
 
-    def _worker(self, state: State, row, ended: set[str], now: datetime, current: bool) -> Worker:
+    def _worker(self, state: State, row, ended: set[str], now: datetime, current: bool,
+                links: dict[str, tuple[list[Link], list[Link]]] | None = None) -> Worker:
         status, reason = row["status"], " ".join((row["status_reason"] or "").split())
+        watching, watched_by = (links or {}).get(row["id"], ((), ()))
         live = current and status in LIVE
         path = seen = None
         if live:
@@ -387,7 +402,8 @@ class Board:
             doing = doing_text(state, row)
         return Worker(row["id"], workers.name(row), workers.label(row), row["role"], status, when(row, now),
                       model_text(self.cfg, state, row), row["title"], reason, row["id"] in ended, doing, live,
-                      str(path) if seen else None, seen, str(workers.folder(self.cfg, row)))
+                      str(path) if seen else None, seen, str(workers.folder(self.cfg, row)), tuple(watching),
+                      tuple(watched_by))
 
     def _conversation(self, session_id: str | None) -> Path | None:
         if not session_id:
@@ -570,6 +586,22 @@ def _description_key(worker: Worker) -> str:
 
 def _facts(worker: Worker) -> dict:
     return {"id": worker.id, "label": worker.label, "name": worker.name, "role": worker.role}
+
+
+def watch_links(state: State, rows) -> dict[str, tuple[list[Link], list[Link]]]:
+    """Each worker's watch lines, by worker id: the workers it watches, and those that watch it, in the order the
+    watches began. `rows`: the active workers; archiving a worker ends its watches."""
+    by_id = {row["id"]: row for row in rows}
+    found: dict[str, tuple[list[Link], list[Link]]] = {}
+    for watch in state.rows("SELECT watcher, watched FROM watches ORDER BY rowid"):
+        watcher, watched = by_id.get(watch["watcher"]), by_id.get(watch["watched"])
+        if watcher is None or watched is None:
+            continue
+        found.setdefault(watcher["id"], ([], []))[0].append(Link(watched["id"], workers.name(watched),
+                                                                 watched["status"]))
+        found.setdefault(watched["id"], ([], []))[1].append(Link(watcher["id"], workers.name(watcher),
+                                                                 watcher["status"]))
+    return found
 
 
 def group_of(row) -> str:

@@ -231,6 +231,22 @@ def test_the_limits_count_the_accounts_that_can_take_work(project):
     assert table["work"].resets == (("weekly", later),)  # the 5-hour limit has reset: its next reset is not known
 
 
+def test_each_worker_has_the_workers_it_watches_and_those_that_watch_it(project):
+    cfg, state, _claude = project.load()
+    made = {key: workers.create(cfg, state, "r1", key, key.title(), "person") for key in ("lead", "a", "b", "gone")}
+    ids = {key: row["id"] for key, row in made.items()}
+    for watcher, watched in (("lead", "b"), ("lead", "a"), ("b", "a"), ("lead", "gone")):
+        state.add_watch(ids[watcher], ids[watched])
+    state.set_status(ids["a"], "waiting", "a question")
+    state.archive_worker(ids["gone"], "done")  # its watches end with it
+    shown = {w.id: w for g in board.Board(cfg).snapshot().groups for w in g.workers}
+    link = {key: board.Link(ids[key], workers.name(made[key]), "idle") for key in ids}
+    link["a"] = board.Link(ids["a"], workers.name(made["a"]), "waiting")
+    assert (shown[ids["lead"]].watching, shown[ids["lead"]].watched_by) == ((link["b"], link["a"]), ())
+    assert (shown[ids["a"]].watching, shown[ids["a"]].watched_by) == ((), (link["lead"], link["b"]))
+    assert (shown[ids["b"]].watching, shown[ids["b"]].watched_by) == ((link["a"],), (link["lead"],))
+
+
 def test_short_times():
     assert [board.span(s) for s in (10, 60, 2700, 3600, 8100, 86400, 97200)] == \
         ["1m", "1m", "45m", "1h", "2h 15m", "1d", "1d 3h"]

@@ -16,8 +16,27 @@ def _text(renderable, width: int = 120) -> str:
 
 
 def _blocks(app) -> dict[str, str]:
-    """The text of each worker block shown, by worker key."""
-    return {block.worker_id: _text(block.content) for block in app.query(board_app.WorkerBlock)}
+    """The text of the three lines of each worker block shown, by worker id."""
+    return {block.worker_id: _text(block.query_one(".lines").content) for block in app.query(board_app.WorkerBlock)}
+
+
+def _drawn(app) -> bool:
+    """Whether the list has its worker blocks, each drawn."""
+    return bool(app.blocks) and all(block.shown is not None for block in app.blocks.values())
+
+
+def _watch_lines(app, worker_id: str) -> list[str]:
+    """A worker block's two watch lines as they show: each label with the entries in sight, and the more line,
+    with single spaces."""
+    found = []
+    for line in app.blocks[worker_id].query(board_app.WatchLine):
+        box = line.query(board_app.WatchScroll)
+        top = round(box.first().scroll_y) if box else 0
+        texts = [" ".join(_text(entry.content).split()) for entry in line.query(board_app.WatchEntry)][top:top + 2]
+        texts = texts or ["—"]
+        texts += [_text(more.content).strip() for more in line.query(board_app.MoreLine)]
+        found.append(f"{line.label} " + " | ".join(texts))
+    return found
 
 
 def _groups(app) -> list[str]:
@@ -41,7 +60,7 @@ def test_the_list_shows_groups_workers_and_limits_and_takes_keys(project, monkey
     async def run():
         app = board_app.BoardApp(cfg)
         async with app.run_test(size=(140, 60)) as pilot:
-            await _until(pilot, lambda: app.blocks)
+            await _until(pilot, lambda: _drawn(app))
             assert _groups(app) == ["▌ needs a person · 1", "▌ running · background · 3", "▌ scheduled · 1",
                                     "▌ finished · 1", f"▸ {board.OLD} · 1   f: unfold"]
             blocks = _blocks(app)
@@ -74,8 +93,8 @@ def test_the_accounts_table_says_when_each_limit_resets():
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
     limits = board.Limits(
         (board.Limit("5-hour", 25, 200, now + timedelta(hours=1, minutes=12)), board.Limit("weekly", 40, 200)),
-        (board.Account("main", (("5-hour", 10), ("weekly", 30)), "",
-                       (("5-hour", now + timedelta(hours=1, minutes=12)), ("weekly", now + timedelta(days=2, hours=3)))),
+        (board.Account("main", (("5-hour", 10), ("weekly", 30)), "", (("5-hour", now + timedelta(hours=1, minutes=12)),
+                                                                      ("weekly", now + timedelta(days=2, hours=3)))),
          board.Account("old", None, "muted"),
          board.Account("spare", (("5-hour", 15), ("weekly", 10)), "", (("5-hour", now - timedelta(minutes=5)),))))
     rows = {line.split()[0]: line for line in _text(board_app.accounts_table(limits, now)).splitlines() if line.strip()}
@@ -83,6 +102,57 @@ def test_the_accounts_table_says_when_each_limit_resets():
     assert "10% (in 1h 12m)" in rows["main"] and "30% (in 2d 3h)" in rows["main"]
     assert "15%  " in rows["spare"] and "(in" not in rows["spare"]  # a reset that passed: no brackets
     assert "muted, not counted" in rows["old"]
+
+
+def test_the_watch_lines_show_two_workers_at_once_and_jump_to_the_one_chosen(project, monkeypatch):
+    from test_gui import _hours_ago
+    from textual import events
+
+    cfg, state, _claude = project.load()
+    made = {key: workers.create(cfg, state, "r1", key, key.title(), "person") for key in ("lead", "a", "b", "old")}
+    ids = {key: row["id"] for key, row in made.items()}
+    for watched in ("a", "b", "old"):
+        state.add_watch(ids["lead"], ids[watched])
+    state.add_watch(ids["b"], ids["a"])
+    state.set_status(ids["old"], "finished")
+    state.execute("UPDATE workers SET status_at = ? WHERE id = ?", _hours_ago(48), ids["old"])
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+    monkeypatch.setattr(board_app, "FLASH", 0.3)
+    name = {key: workers.name(row) for key, row in made.items()}
+    scrolled = f"{name['old']} finished | … 1 above ↑"
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        async with app.run_test(size=(140, 60)) as pilot:
+            await _until(pilot, lambda: _drawn(app) and _watch_lines(app, ids["lead"])[0].count("idle") == 2)
+            assert _watch_lines(app, ids["lead"]) == [
+                f"watching: {name['a']} idle | {name['b']} idle | … 1 more ↓", "watched by: —"]
+            assert _watch_lines(app, ids["a"]) == [
+                "watching: —", f"watched by: {name['lead']} idle | {name['b']} idle"]
+            box = app.blocks[ids["lead"]].query_one(board_app.WatchScroll)
+            await pilot._post_mouse_events([events.MouseScrollDown], box)  # the wheel: one entry at a time
+            await _until(pilot, lambda: _watch_lines(app, ids["lead"])[0].endswith(scrolled))
+            await pilot._post_mouse_events([events.MouseScrollUp], box)
+            await _until(pilot, lambda: _watch_lines(app, ids["lead"])[0].endswith("… 1 more ↓"))
+            app.blocks[ids["lead"]].focus()
+            await pilot.press("right")  # into the watch lines
+            assert isinstance(app.focused, board_app.WatchEntry) and app.focused.link.id == ids["a"]
+            await pilot.press("down", "down")  # the third one: the box scrolls
+            assert app.focused.link.id == ids["old"]
+            await _until(pilot, lambda: _watch_lines(app, ids["lead"])[0].endswith(scrolled))
+            await pilot.press("left")
+            assert app.focused is app.blocks[ids["lead"]]
+            await pilot.press("right", "down", "down", "enter")  # a jump to a folded finished worker unfolds them
+            await _until(pilot, lambda: ids["old"] in app.blocks and app.focused is app.blocks[ids["old"]])
+            assert app.old_open and app.blocks[ids["old"]].has_class("flash")
+            await _until(pilot, lambda: not app.blocks[ids["old"]].has_class("flash"))
+            entry = next(e for e in app.blocks[ids["a"]].query(board_app.WatchEntry) if e.link.id == ids["b"])
+            await pilot.click(entry)  # a click jumps too, and does not open the worker's page
+            await _until(pilot, lambda: app.focused is app.blocks[ids["b"]])
+            assert app.blocks[ids["b"]].has_class("flash") and app.screen is app.screen_stack[0]
+            await pilot.press("q")
+
+    asyncio.run(run())
 
 
 def test_a_text_being_written_turns_and_shows_once_it_comes(project, monkeypatch):
@@ -102,7 +172,7 @@ def test_a_text_being_written_turns_and_shows_once_it_comes(project, monkeypatch
     async def run():
         app = board_app.BoardApp(cfg)
         async with app.run_test(size=(140, 30)) as pilot:
-            await _until(pilot, lambda: app.blocks)
+            await _until(pilot, lambda: _drawn(app))
             await _until(pilot, lambda: any(c in _blocks(app)[row["id"]].splitlines()[1][:3] for c in "|/-\\"))
             block = _blocks(app)[row["id"]]
             assert "Busy one" in block and "Currently: Building." in block  # the title and the last step, until then
@@ -167,7 +237,7 @@ def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell
     async def run():
         app = board_app.BoardApp(cfg)
         async with app.run_test(size=(140, 50)) as pilot:
-            await _until(pilot, lambda: app.blocks)
+            await _until(pilot, lambda: _drawn(app))
             assert isinstance(app.focused, board_app.LimitsLine)  # the top line has the highlight first
             await pilot.press("enter")
             assert app.query_one("#accounts").has_class("shown")
@@ -225,7 +295,7 @@ def test_the_screen_box_holds_the_history_and_stays_where_the_person_scrolled(pr
         monkeypatch.setattr(app.board, "screen", lambda worker: board.SessionView(
             True, f"\x1b[1mscreen {next(screens)}\x1b[0m", tuple(f"history {n}" for n in range(300))))
         async with app.run_test(size=(140, 50)) as pilot:
-            await _until(pilot, lambda: app.blocks)
+            await _until(pilot, lambda: _drawn(app))
             app.open_worker(row["id"])
             await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen) and app.screen.view)
             page = app.screen
@@ -260,7 +330,7 @@ def test_the_history_is_drawn_in_pieces_and_only_the_pieces_that_changed_again(p
         app = board_app.BoardApp(cfg)
         monkeypatch.setattr(app.board, "screen", lambda worker: views["now"])
         async with app.run_test(size=(140, 50)) as pilot:
-            await _until(pilot, lambda: app.blocks)
+            await _until(pilot, lambda: _drawn(app))
             app.open_worker(row["id"])
             await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen) and app.screen.view)
             page = app.screen
@@ -316,7 +386,7 @@ def test_the_button_hands_the_terminal_to_vahtovik_open_and_shows_the_page_again
 
         monkeypatch.setattr(app, "suspend", suspend)
         async with app.run_test(size=(140, 50)) as pilot:
-            await _until(pilot, lambda: app.blocks)
+            await _until(pilot, lambda: _drawn(app))
             app.open_worker(row["id"])
             await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen) and app.screen.page)
             page = app.screen
