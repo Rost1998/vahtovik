@@ -68,6 +68,23 @@ def test_the_list_shows_groups_workers_and_limits_and_takes_keys(project, monkey
     asyncio.run(run())
 
 
+def test_the_accounts_table_says_when_each_limit_resets():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    limits = board.Limits(
+        (board.Limit("5-hour", 25, 200, now + timedelta(hours=1, minutes=12)), board.Limit("weekly", 40, 200)),
+        (board.Account("main", (("5-hour", 10), ("weekly", 30)), "",
+                       (("5-hour", now + timedelta(hours=1, minutes=12)), ("weekly", now + timedelta(days=2, hours=3)))),
+         board.Account("old", None, "muted"),
+         board.Account("spare", (("5-hour", 15), ("weekly", 10)), "", (("5-hour", now - timedelta(minutes=5)),))))
+    rows = {line.split()[0]: line for line in _text(board_app.accounts_table(limits, now)).splitlines() if line.strip()}
+    assert "25/200% (in 1h 12m)" in rows["all"] and "40/200% " in rows["all"] + " "
+    assert "10% (in 1h 12m)" in rows["main"] and "30% (in 2d 3h)" in rows["main"]
+    assert "15%  " in rows["spare"] and "(in" not in rows["spare"]  # a reset that passed: no brackets
+    assert "muted, not counted" in rows["old"]
+
+
 def test_a_text_being_written_turns_and_shows_once_it_comes(project, monkeypatch):
     cfg, state, _claude = project.load()
     row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")

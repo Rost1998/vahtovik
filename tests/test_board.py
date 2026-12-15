@@ -209,21 +209,26 @@ def test_the_limits_count_the_accounts_that_can_take_work(project):
         project.account(name)
     project.account("gone", token=None)
     cfg, state, _claude = project.load()
-    passed = utc_iso(datetime.now(timezone.utc) - timedelta(hours=1))  # reset since the check: nothing used
-    _usage(state, "main", (*FIVE_HOUR, 90, None), (*WEEKLY, 57, None), (*FABLE, 20, None))
-    _usage(state, "work", (*FIVE_HOUR, 40, passed), (*WEEKLY, 20, None))
-    _usage(state, "spare", (*FIVE_HOUR, 25, None), (*WEEKLY, 10, None))
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    passed = utc_iso(now - timedelta(hours=1))  # reset since the check: nothing used
+    soon, later, latest = (now + timedelta(hours=hours) for hours in (1, 3, 50))
+    _usage(state, "main", (*FIVE_HOUR, 90, utc_iso(later)), (*WEEKLY, 57, utc_iso(latest)), (*FABLE, 20, None))
+    _usage(state, "work", (*FIVE_HOUR, 40, passed), (*WEEKLY, 20, utc_iso(later)))
+    _usage(state, "spare", (*FIVE_HOUR, 25, utc_iso(soon)), (*WEEKLY, 10, None))  # muted: its reset does not count
     _usage(state, "old", (*FIVE_HOUR, 5, None), hours_ago=5)  # too old to count
     accounts.set_muted(state, "spare", True)
     limits = board.Board(cfg).snapshot().limits
-    assert limits.line == (board.Limit("5-hour", 90, 200), board.Limit("weekly", 77, 200),
+    assert limits.line == (board.Limit("5-hour", 90, 200, later), board.Limit("weekly", 77, 200, later),
                            board.Limit("weekly Fable", 20, 100))
     table = {a.name: a for a in limits.accounts}
     assert list(table) == ["gone", "main", "old", "spare", "work"]
     assert table["main"].used == (("5-hour", 90), ("weekly", 57), ("weekly Fable", 20)) and table["main"].note == ""
+    assert table["main"].resets == (("5-hour", later), ("weekly", latest))
     assert table["spare"].note == "muted" and table["spare"].used == (("5-hour", 25), ("weekly", 10))
+    assert table["spare"].resets == (("5-hour", soon),)
     assert (table["old"].note, table["old"].used) == ("no usage numbers", None)
     assert table["gone"].note == "no token" and table["work"].used == (("5-hour", 0), ("weekly", 20))
+    assert table["work"].resets == (("weekly", later),)  # the 5-hour limit has reset: its next reset is not known
 
 
 def test_short_times():

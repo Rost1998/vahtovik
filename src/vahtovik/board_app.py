@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import colorsys
 import time
+from datetime import datetime, timezone
 
 from rich.console import Group as Lines
 from rich.console import RenderableType
@@ -76,29 +77,40 @@ def health_line(health: board.Health) -> RenderableType:
     return Line(" · ".join(health.reasons), style=f"bold {HEALTH_COLOURS[health.level]}")
 
 
-def accounts_table(limits: board.Limits | None) -> RenderableType:
-    """Each account's own numbers: the percent it has used of each limit, and why it does not count, if so."""
+def accounts_table(limits: board.Limits | None, now: datetime | None = None) -> RenderableType:
+    """Each account's own numbers: the percent it has used of each limit and the time until it resets, and why
+    the account does not count, if so. The `all` row has the soonest reset of the accounts that count."""
     if limits is None or not limits.accounts:
         return Line("")
+    now = now or datetime.now(timezone.utc)
     labels = list(dict.fromkeys([limit.label for limit in limits.line]
                                 + [label for a in limits.accounts for label, _ in a.used or ()]))
     table = Table(box=None, padding=(0, 2, 0, 0), show_edge=False, header_style="dim")
     table.add_column("")
     for label in labels:
-        table.add_column(label, justify="right")
+        table.add_column(label)
     table.add_column("")
     sums = {limit.label: limit for limit in limits.line}
     table.add_row(Line("all", style="bold"),
-                  *[Line(f"{round(sums[label].used)}/{round(sums[label].total)}%",
-                         style=colour(sums[label].used, sums[label].total)) if label in sums else Line("—")
-                    for label in labels], Line(""))
+                  *[used_cell(f"{round(sums[label].used)}/{round(sums[label].total)}%",
+                              colour(sums[label].used, sums[label].total), sums[label].resets_at, now)
+                    if label in sums else Line("—") for label in labels], Line(""))
     for account in limits.accounts:
-        used = dict(account.used or ())
+        used, resets = dict(account.used or ()), dict(account.resets)
         table.add_row(Line(account.name),
-                      *[Line(f"{round(used[label])}%", style=colour(used[label], 100)) if label in used
-                        else Line("—", style="dim") for label in labels],
+                      *[used_cell(f"{round(used[label])}%", colour(used[label], 100), resets.get(label), now)
+                        if label in used else Line("—", style="dim") for label in labels],
                       Line(f"{account.note}, not counted" if account.note else "", style="dim"))
     return table
+
+
+def used_cell(text: str, style: str, resets_at: datetime | None, now: datetime) -> Line:
+    """A cell of the accounts' table: the percent used, and the time until the limit resets, such as
+    "30% (in 2d 3h)"."""
+    cell = Line(text, style=style)
+    if resets_at is not None and resets_at > now:
+        cell.append(f" (in {board.span((resets_at - now).total_seconds())})", style="dim")
+    return cell
 
 
 def mark(text: board.Text, frame: int) -> Line:
@@ -305,7 +317,8 @@ class BoardApp(App):
         self.query_one("#limits", LimitsLine).update(limits_line(snapshot, health, self.beat))
         self.query_one("#health", Static).update(health_line(health))
         self.query_one("#health", Static).set_class(bool(health.reasons), "shown")
-        self.query_one("#accounts", Static).update(accounts_table(snapshot.limits if snapshot else None))
+        self.query_one("#accounts", Static).update(
+            accounts_table(snapshot.limits, snapshot.at) if snapshot else Line(""))
 
     async def _draw_list(self) -> None:
         snapshot = self.snapshot

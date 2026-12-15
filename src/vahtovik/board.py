@@ -118,6 +118,7 @@ class Limit:
     label: str
     used: float
     total: float
+    resets_at: datetime | None = None  # the soonest reset of the accounts that count; None: none known
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ class Account:
     name: str
     used: tuple[tuple[str, float], ...] | None  # (limit, percent used); None without fresh numbers
     note: str  # why it does not count: "no token", "muted", "no usage numbers"; "" when it counts
+    resets: tuple[tuple[str, datetime], ...] = ()  # (limit, when it resets next), for the limits that will reset
 
 
 @dataclass(frozen=True)
@@ -678,22 +680,28 @@ def model_text(cfg: Config, state: State, row) -> str:
 
 
 def limits(cfg: Config, state: State, now: datetime) -> Limits | None:
-    """The usage limits: for each one, what the accounts that can take work have used, summed, of 100% each; and
-    each account's own numbers. None without Claude accounts."""
+    """The usage limits: for each one, what the accounts that can take work have used, summed, of 100% each, and
+    the soonest of their resets; and each account's own numbers and resets. None without Claude accounts."""
     if cfg.claude.auth != "subscription" or not accounts.names(cfg):
         return None
     usable = set(accounts.usable(cfg))
     sums: dict[str, list[float]] = {}  # each limit's used percents on the accounts that count, in the accounts' order
+    soonest: dict[str, datetime] = {}  # each limit's soonest reset on the accounts that count
     table = []
     for name in accounts.names(cfg):
         numbers = usage_limits.used_now(cfg, state, name, now)
         note = ("no token" if name not in usable else "muted" if accounts.muted(state, name)
                 else "no usage numbers" if numbers is None else "")
         used = tuple((usage_limits.label(meter), percent) for meter, percent in numbers or [])
+        resets = tuple((usage_limits.label(meter), reset) for meter, _ in numbers or []
+                       if (reset := usage_limits.when(meter.resets_at)) and reset > now)
         for label, percent in used:
             sums.setdefault(label, [])
             if not note:
                 sums[label].append(percent)
-        table.append(Account(name, used if numbers is not None else None, note))
-    line = tuple(Limit(label, sum(percents), 100.0 * len(percents)) for label, percents in sums.items() if percents)
+        for label, reset in resets if not note else ():
+            soonest[label] = min(reset, soonest.get(label, reset))
+        table.append(Account(name, used if numbers is not None else None, note, resets))
+    line = tuple(Limit(label, sum(percents), 100.0 * len(percents), soonest.get(label))
+                 for label, percents in sums.items() if percents)
     return Limits(line, tuple(table))
