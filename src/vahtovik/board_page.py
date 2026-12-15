@@ -219,8 +219,10 @@ class WorkerScreen(Screen):
         self._draw_history(box, parsed, at_end)
         self.query_one("#visible", Static).update(text)
         self.view = view
-        if at_end:
-            self.call_after_refresh(box.scroll_end, animate=False)
+        if at_end:  # unless the person scrolls away before it is drawn
+            planned = box.scroll_y
+            self.call_after_refresh(lambda: box.scroll_y == planned and box.scroll_end(animate=False,
+                                                                                         immediate=True))
 
     def _draw_history(self, box: VerticalScroll, parsed: dict[int, tuple[str, Line]], at_end: bool) -> None:
         """Draw the pieces of the history that changed, add the new ones, and take away the ones that tmux
