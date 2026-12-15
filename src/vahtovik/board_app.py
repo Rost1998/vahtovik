@@ -9,6 +9,8 @@ at each good read, green while all is well (board.health), so a list that stoppe
 from __future__ import annotations
 
 import colorsys
+import functools
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -22,7 +24,8 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, SelectionList, Static
+from textual.widget import Widget
+from textual.widgets import Footer, Input, SelectionList, Static
 from textual.widgets.selection_list import Selection
 
 from . import board
@@ -37,7 +40,9 @@ WATCH_SHOWN = 2  # entries of a watch line shown at once: the box scrolls to the
 FLASH = 1.5  # seconds a worker's block flashes after a jump to it
 FILTER_SHOWN = 40  # characters of the names chosen, on a part of the filter line
 STATUSES = tuple(status for _title, statuses in board.GROUPS for status in statuses)
-LIST_ACTIONS = {"accounts", "old", "choose", "clear_filter"}  # keys of the list, not of a worker's page
+LIST_ACTIONS = {"accounts", "old", "choose", "clear_filter", "search", "search_next", "clear_search"}  # not on a page
+MATCH, CURRENT_MATCH = "#000000 on #e3c14d", "bold #000000 on #f0883e"  # yellow, and orange for the current one
+ERROR = "bold #e5534b"
 HEALTH_COLOURS = {board.WELL: "#3fb950", board.LATE: "#d9a21b", board.DOWN: "#e5534b"}  # green, orange, red
 STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "waiting": "bold #d9a21b",
                  "maintenance": "bold #e5534b", "failed": "bold #e5534b", "finished": "bold #3fb950"}
@@ -132,8 +137,53 @@ def mark(text: board.Text, frame: int) -> Line:
 
 
 def worker_block(worker: board.Worker, description: board.Text, doing: board.Text, widths: dict[str, int],
-                 frame: int, now: float | None = None) -> RenderableType:
-    """A worker's three lines: its name line, its description, and what it is doing now."""
+                 frame: int, now: float | None = None, found: re.Pattern | None = None,
+                 current: tuple[int, int] | None = None) -> RenderableType:
+    """A worker's three lines: its name line, its description, and what it is doing now; with the matches of a
+    search marked, and its current match, as (line, number of the match in the line), marked apart."""
+    head, about, now_line = worker_lines(worker, description, doing, widths, now)
+    for number, line in enumerate((head, about, now_line)):
+        mark_matches(line, found, current[1] if current and current[0] == number else None)
+    rows = Table.grid(expand=True)
+    rows.add_column(width=2, no_wrap=True)
+    rows.add_column(ratio=1)
+    rows.add_row(mark(description, frame), about)
+    rows.add_row(mark(doing, frame), now_line)
+    return Lines(head, rows)
+
+
+def mark_matches(line: Line, found: re.Pattern | None, current: int | None = None) -> None:
+    """Mark the matches of a search in a line, as Vim does: the current one apart from the others."""
+    for number, match in enumerate(matches(found, line.plain)):
+        line.stylize(CURRENT_MATCH if number == current else MATCH, match.start(), match.end())
+
+
+def matches(found: re.Pattern | None, text: str) -> list[re.Match]:
+    """The matches of a search in a text, without empty ones."""
+    return [m for m in found.finditer(text) if m.end() > m.start()] if found else []
+
+
+@dataclass(frozen=True)
+class Search:
+    """A search, as typed after `/`, or after `?` to search up the list: then `n` goes up, and `N` down."""
+    text: str
+    up: bool = False
+
+
+@functools.lru_cache(maxsize=64)
+def pattern(text: str) -> re.Pattern:
+    """A search's pattern: a Python regular expression, or plain text when it is not a valid one. Case counts only
+    when the pattern has a capital letter, as with Vim's `ignorecase` and `smartcase`."""
+    flags = 0 if any(c.isupper() for c in text) else re.IGNORECASE
+    try:
+        return re.compile(text, flags)
+    except re.error:
+        return re.compile(re.escape(text), flags)
+
+
+def worker_lines(worker: board.Worker, description: board.Text, doing: board.Text, widths: dict[str, int],
+                 now: float | None = None) -> tuple[Line, Line, Line]:
+    """A worker's three lines as text: the name line, the description, and what it is doing now."""
     head = Line(no_wrap=True, overflow="ellipsis")
     head.append(fit(worker.name, widths["name"]), style="bold")
     head.append(" │ ", style="dim")
@@ -151,12 +201,7 @@ def worker_block(worker: board.Worker, description: board.Text, doing: board.Tex
         if text.progress == "failed" and text.why:
             why = text.why if len(text.why) <= WHY_SHOWN else text.why[:WHY_SHOWN - 3] + "..."
             line.append(f"  (no AI text: {why})", style="dim")
-    rows = Table.grid(expand=True)
-    rows.add_column(width=2, no_wrap=True)
-    rows.add_column(ratio=1)
-    rows.add_row(mark(description, frame), about)
-    rows.add_row(mark(doing, frame), now_line)
-    return Lines(head, rows)
+    return head, about, now_line
 
 
 def fit(text: str, width: int) -> str:
@@ -171,6 +216,18 @@ def link_line(link: board.Link, width: int) -> Line:
     line.append("  ")
     line.append(link.status, style=STATUS_STYLES.get(link.status, "dim"))
     return line
+
+
+def where(index: int, count: int, wrapped: bool, up: bool) -> str:
+    """Where the current match is, as Vim says it: "[2/5]", after a note when the search went past an end."""
+    note = ("search hit TOP, continuing at BOTTOM " if up else "search hit BOTTOM, continuing at TOP ") if wrapped \
+        else ""
+    return f"{note}[{index + 1}/{count}]"
+
+
+def links_width(worker: board.Worker) -> int:
+    """The width of the names in a worker's watch lines: the longest, at most WIDTHS."""
+    return min(WIDTHS["name"], max([len(link.name) for link in (*worker.watching, *worker.watched_by)] or [0]))
 
 
 def more_text(count: int, top: int) -> str:
@@ -269,6 +326,14 @@ class FilterPart(Static):
 class Choices(SelectionList):
     """A filter's list of choices, under the filter line: Space or Enter ticks or unticks, Escape closes it."""
     BINDINGS = [Binding("escape", "app.close_choices", "close")]
+
+
+class SearchInput(Input):
+    """Where a search's pattern is typed: Enter searches, Escape gives up, and the up and down arrows go through
+    the searches typed before."""
+    BINDINGS = [Binding("escape", "app.cancel_search", "give up", show=False),
+                Binding("up", "app.search_history(-1)", "earlier", show=False),
+                Binding("down", "app.search_history(1)", "later", show=False)]
 
 
 class GroupTitle(Static):
@@ -373,13 +438,17 @@ class WatchLine(Horizontal):
             if len(self.links) > WATCH_SHOWN:
                 yield MoreLine(more_text(len(self.links), 0), classes="more")
 
-    def draw(self, links: tuple[board.Link, ...], width: int) -> None:
+    def draw(self, links: tuple[board.Link, ...], width: int, found: re.Pattern | None = None,
+             current: int | None = None, current_number: int = 0) -> None:
         """Draw the entries again, as their workers' statuses change: the same workers, as the list is built again
-        when the watches change."""
+        when the watches change. With a search, its matches are marked; `current`: the entry with the current
+        match, and `current_number` its number in the entry."""
         self.links = links
-        for entry, link in zip(self.query(WatchEntry), links):
+        for number, (entry, link) in enumerate(zip(self.query(WatchEntry), links)):
             entry.link = link
-            entry.update(link_line(link, width))
+            line = link_line(link, width)
+            mark_matches(line, found, current_number if number == current else None)
+            entry.update(line)
 
     def draw_more(self, top: int) -> None:
         for more in self.query(MoreLine):
@@ -402,18 +471,26 @@ class WorkerBlock(Vertical):
         yield WatchLine("watching:", self.worker.watching)
         yield WatchLine("watched by:", self.worker.watched_by)
 
-    def draw(self, worker: board.Worker, lines: RenderableType) -> bool:
-        """Draw the block; False while its parts are not there yet, as the timer may come between its mounting
-        and its composing."""
-        found, watch_lines = self.query(".lines"), self.query(WatchLine)
-        if not found or len(watch_lines) != 2:
+    def draw(self, worker: board.Worker, lines: RenderableType, found: re.Pattern | None = None,
+             current: tuple[int, int] | None = None) -> bool:
+        """Draw the block, with the matches of a search marked in its watch lines; `current`: the current match,
+        as (line, number in the line), the watch lines' entries counting after the three lines. False while its
+        parts are not there yet, as the timer may come between its mounting and its composing."""
+        parts, watch_lines = self.query(".lines"), self.query(WatchLine)
+        if not parts or len(watch_lines) != 2:
             return False
         self.worker = worker
-        found.first(Static).update(lines)
-        width = min(WIDTHS["name"], max([len(link.name) for link in (*worker.watching, *worker.watched_by)] or [0]))
-        watch_lines[0].draw(worker.watching, width)
-        watch_lines[1].draw(worker.watched_by, width)
+        parts.first(Static).update(lines)
+        width = links_width(worker)
+        line, number = current or (-1, 0)
+        watch_lines[0].draw(worker.watching, width, found, line - 3, number)
+        watch_lines[1].draw(worker.watched_by, width, found, line - 3 - len(worker.watching), number)
         return True
+
+    def entry(self, line: int) -> WatchEntry | None:
+        """The watch lines' entry that a search's line number names: the entries count after the three lines."""
+        entries = list(self.query(WatchEntry))
+        return entries[line - 3] if 3 <= line < 3 + len(entries) else None
 
     def on_focus(self) -> None:
         self.app.focused_id = self.worker_id
@@ -465,6 +542,14 @@ class BoardApp(App):
     #chooser.shown { display: block; }
     #choices { width: auto; min-width: 30; max-width: 60; height: auto; max-height: 14; }
     #choices-hint { color: $text-muted; padding: 0 1; }
+    #searchbar { height: 1; padding: 0 1; display: none; }
+    #searchbar.shown { display: block; }
+    #search-prompt { width: 1; }
+    #search-input { width: 1fr; height: 1; padding: 0; border: none; background: transparent; }
+    #search-input.done { display: none; }
+    #search-shown { width: 1fr; display: none; }
+    #search-shown.shown { display: block; }
+    #search-message { width: auto; padding: 0 0 0 2; }
     #list { height: 1fr; }
     .group { margin-top: 1; padding: 0 1; background: $boost; text-style: bold; }
     .group.old { color: $text-muted; }
@@ -478,6 +563,11 @@ class BoardApp(App):
         Binding("r", "choose('roles')", "roles"),
         Binding("s", "choose('statuses')", "statuses"),
         Binding("x", "clear_filter", "clear filter", show=False),
+        Binding("slash", "search(False)", "search"),
+        Binding("question_mark", "search(True)", "search up", show=False),
+        Binding("n", "search_next(False)", "next match", show=False),
+        Binding("N", "search_next(True)", "previous match", show=False),
+        Binding("escape", "clear_search", "hide the search", show=False),
         Binding("ctrl+c", "quit", show=False, priority=True),
     ]
 
@@ -501,8 +591,20 @@ class BoardApp(App):
         self.filter = Filter()
         self.groups: tuple[board.Group, ...] = ()  # the snapshot's groups, with the workers the filter keeps
         self.choosing: str | None = None  # the filter whose list of choices is open: "roles" or "statuses"
+        self.search: Search | None = None  # the last search, for n and N
+        self.typing: Search | None = None  # the search being typed: its matches are marked as it is typed
+        self.marked = False  # whether the last search's matches are marked; Escape on the list hides them
+        self.current: tuple[str, int, int] | None = None  # the current match: (worker id, line, number in the line)
+        self.origin: tuple[Widget | None, float] | None = None  # where the highlight was when the typing began
+        self.history: list[str] = []  # the searches typed, the oldest first
+        self.history_at = 0
 
     def compose(self) -> ComposeResult:
+        with Horizontal(id="searchbar"):
+            yield Static("/", id="search-prompt")
+            yield SearchInput(id="search-input", compact=True)
+            yield Static("", id="search-shown")
+            yield Static("", id="search-message")
         yield LimitsLine(limits_line(None), id="limits")
         yield Static("", id="health")
         yield Static("", id="accounts")
@@ -639,9 +741,14 @@ class BoardApp(App):
         description, doing = self.board.description(worker), self.board.currently(worker)
         moving = "running" in (description.progress, doing.progress)
         age = board.ago(doing.at) if doing.at else ""
-        shown = (worker, description, doing, age, self.frame % len(SPINNER) if moving else None, self.widths)
-        if shown != block.shown and block.draw(worker, worker_block(worker, description, doing, self.widths,
-                                                                     self.frame)):
+        marked = self._marked()
+        found = pattern(marked.text) if marked else None
+        current = self.current[1:] if found and self.current and self.current[0] == worker.id else None
+        shown = (worker, description, doing, age, self.frame % len(SPINNER) if moving else None, self.widths,
+                 marked, current)
+        if shown != block.shown and block.draw(
+                worker, worker_block(worker, description, doing, self.widths, self.frame, found=found,
+                                     current=current), found, current):
             block.shown = shown
 
     def spin(self) -> None:
@@ -703,9 +810,12 @@ class BoardApp(App):
             self.query_one(f"#filter-{kind}", FilterPart).focus()
 
     def on_descendant_focus(self, event: events.DescendantFocus) -> None:
-        """The list of choices closes when the highlight goes elsewhere than to it or to the filter line."""
+        """The list of choices closes when the highlight goes elsewhere than to it or to the filter line, and the
+        typing of a search ends when the highlight leaves the search bar, as after a click on a worker."""
         if self.choosing and not isinstance(event.widget, (Choices, FilterPart)):
             self.action_close_choices(back=False)
+        if self.typing is not None and not isinstance(event.widget, SearchInput):
+            self.action_cancel_search(back=False)
 
     async def on_selection_list_selected_changed(self, event: SelectionList.SelectedChanged) -> None:
         if self.choosing:
@@ -719,6 +829,214 @@ class BoardApp(App):
         await self._draw_list()
         if isinstance(self.focused, FilterPart) and not self.focused.display:
             self.query_one("#filter-roles", FilterPart).focus()
+
+    # searching, as in Vim
+
+    def action_search(self, up: bool) -> None:
+        """Open the search bar at the top, as Vim's `/`, or `?` to search up the list."""
+        if self.typing is not None:
+            return
+        self.origin = (self.focused, self.query_one("#list", VerticalScroll).scroll_y, self.current)
+        self.typing = Search("", up)
+        self.history_at = len(self.history)
+        box = self.query_one("#search-input", SearchInput)
+        box.value = ""
+        self._show_bar(editing=True)
+        box.focus()
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        """Mark the matches as the pattern is typed, and show the first one from where the highlight is, without
+        moving the highlight, as Vim's `incsearch` does."""
+        if event.input.id != "search-input" or self.typing is None:
+            return
+        self.typing = Search(event.value, self.typing.up)
+        found = self._all_matches(self.typing) if event.value else []
+        if found:
+            await self._land(found[self._from_origin(found, self.typing.up)[0]], focus=False)
+            return
+        self.current = None
+        self._redraw()
+        if self.origin:
+            self.query_one("#list", VerticalScroll).scroll_to(y=self.origin[1], animate=False)
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Enter: go to the first match from where the highlight was, as Vim does; an empty pattern searches again
+        for the last one."""
+        if event.input.id != "search-input" or self.typing is None:
+            return
+        up = self.typing.up
+        text = event.value or (self.search.text if self.search else "")
+        if event.value:
+            self.history = [old for old in self.history if old != event.value] + [event.value]
+        found = self._all_matches(Search(text, up)) if text else []
+        index, wrapped = self._from_origin(found, up) if found else (0, False)
+        self._end_typing()
+        if not text:
+            self._show_bar(False, "E35: No previous regular expression", error=True)
+            return
+        self.search, self.marked = Search(text, up), True
+        if not found:
+            self.current = None
+            self._redraw()
+            self._show_bar(False, f"E486: Pattern not found: {text}", error=True)
+            return
+        await self._land(found[index], focus=True)
+        self._show_bar(False, where(index, len(found), wrapped, up))
+
+    def action_cancel_search(self, back: bool = True) -> None:
+        """Escape in the search bar: give the typing up, and go back to where the highlight was, with `back`."""
+        if self.typing is None:
+            return
+        previous = self.origin[2] if self.origin else None
+        self._end_typing(back)
+        self.current = previous
+        self._redraw()
+        if self.search and self.marked:
+            self._show_bar(False)
+        else:
+            self.query_one("#searchbar").remove_class("shown")
+
+    async def action_search_next(self, reverse: bool) -> None:
+        """`n`: the next match of the last search, in its direction; `N`, the other way. At an end it goes on at
+        the other end, and says so."""
+        if self.search is None:
+            self._show_bar(False, "E35: No previous regular expression", error=True)
+            return
+        up = self.search.up != reverse
+        self.marked = True
+        found = self._all_matches(self.search)
+        if not found:
+            self.current = None
+            self._redraw()
+            self._show_bar(False, f"E486: Pattern not found: {self.search.text}", error=True)
+            return
+        index, wrapped = self._step(found, up)
+        await self._land(found[index], focus=True)
+        self._show_bar(False, where(index, len(found), wrapped, up))
+
+    def action_clear_search(self) -> None:
+        """Escape on the list: hide the search bar and the marks, as Vim's `:nohlsearch`; `n` shows them again."""
+        if not self.marked:
+            return
+        self.marked, self.current = False, None
+        self.query_one("#searchbar").remove_class("shown")
+        self._redraw()
+
+    def action_search_history(self, step: int) -> None:
+        """The up and down arrows in the search bar: the searches typed before."""
+        if not self.history:
+            return
+        self.history_at = max(0, min(len(self.history), self.history_at + step))
+        box = self.query_one("#search-input", SearchInput)
+        box.value = self.history[self.history_at] if self.history_at < len(self.history) else ""
+        box.cursor_position = len(box.value)
+
+    def _end_typing(self, back: bool = True) -> None:
+        """Close the typing; with `back`, give the highlight back to where it was when the typing began."""
+        origin, self.typing, self.origin = self.origin, None, None
+        self.query_one("#search-input", SearchInput).add_class("done")
+        if not back:
+            return
+        if origin and origin[0] is not None and origin[0].is_attached:
+            origin[0].focus(scroll_visible=False)
+            self.query_one("#list", VerticalScroll).scroll_to(y=origin[1], animate=False)
+        else:
+            self.restore_focus()
+
+    def _show_bar(self, editing: bool, message: str = "", error: bool = False) -> None:
+        """The search bar: the pattern being typed, or the last search; and on the right how many matches there
+        are and which one is current, or why there is none."""
+        search = self.typing if editing else self.search
+        self.query_one("#searchbar").add_class("shown")
+        self.query_one("#search-prompt", Static).update("?" if search and search.up else "/")
+        self.query_one("#search-input", SearchInput).set_class(not editing, "done")
+        shown = self.query_one("#search-shown", Static)
+        shown.update(Line(search.text if search and not editing else ""))
+        shown.set_class(not editing, "shown")
+        self.query_one("#search-message", Static).update(Line(message, style=ERROR if error else "dim"))
+
+    def _marked(self) -> Search | None:
+        """The search whose matches are marked: the one being typed, or else the last one, unless hidden."""
+        if self.typing is not None:
+            return self.typing if self.typing.text else None
+        return self.search if self.marked else None
+
+    def _searched(self) -> list[board.Worker]:
+        """The workers a search goes through, in the list's order: those the filter keeps, the folded ones too."""
+        return [w for g in self.groups for w in g.workers]
+
+    def _texts(self, worker: board.Worker) -> list[str]:
+        """The text of a worker's lines as the list draws them: its three lines, then its watch lines' entries."""
+        lines = worker_lines(worker, self.board.description(worker), self.board.currently(worker), self.widths)
+        width = links_width(worker)
+        return [line.plain for line in lines] + [link_line(link, width).plain
+                                                 for link in (*worker.watching, *worker.watched_by)]
+
+    def _all_matches(self, search: Search) -> list[tuple[int, int, int, str]]:
+        """Every match of a search, in the list's order: (the worker's place, line, number in the line, worker
+        id). The number in the line, not the column, names a match: the columns of the name line move when the
+        old finished workers unfold."""
+        found, result = pattern(search.text), []
+        for place, worker in enumerate(self._searched()):
+            for line, text in enumerate(self._texts(worker)):
+                result += [(place, line, number, worker.id) for number in range(len(matches(found, text)))]
+        return result
+
+    def _origin_place(self) -> int | None:
+        """The place in the list of the worker that had the highlight when the search began, or has it now; None
+        when the highlight is above the workers."""
+        widget = self.origin[0] if self.origin else self.focused
+        block = next((w for w in widget.ancestors_with_self if isinstance(w, WorkerBlock)), None) if widget else None
+        ids = [w.id for w in self._searched()]
+        return ids.index(block.worker_id) if block and block.worker_id in ids else None
+
+    def _from_origin(self, found: list[tuple[int, int, int, str]], up: bool) -> tuple[int, bool]:
+        """The first match from where the highlight is, down or up the list, and whether it went past an end. Down
+        from a worker, its own matches come first; up, those of the workers above it."""
+        place = self._origin_place()
+        if not up:
+            after = [n for n, match in enumerate(found) if place is None or match[0] >= place]
+            return (after[0], False) if after else (0, True)
+        before = [n for n, match in enumerate(found) if place is not None and match[0] < place]
+        return (before[-1], False) if before else (len(found) - 1, True)
+
+    def _step(self, found: list[tuple[int, int, int, str]], up: bool) -> tuple[int, bool]:
+        """The match after the current one, down or up the list, and whether it went past an end."""
+        ids = [w.id for w in self._searched()]
+        if self.current is None or self.current[0] not in ids:
+            return self._from_origin(found, up)
+        key = (ids.index(self.current[0]), *self.current[1:])
+        if not up:
+            after = [n for n, match in enumerate(found) if match[:3] > key]
+            return (after[0], False) if after else (0, True)
+        before = [n for n, match in enumerate(found) if match[:3] < key]
+        return (before[-1], False) if before else (len(found) - 1, True)
+
+    async def _land(self, match: tuple[int, int, int, str], focus: bool) -> None:
+        """Make a match the current one, and show it: with `focus`, its worker gets the highlight, and the old
+        finished workers unfold if it is one of them; without, the list only scrolls to it."""
+        _place, line, number, worker_id = match
+        self.current = (worker_id, line, number)
+        group = next((g for g in self.groups if any(w.id == worker_id for w in g.workers)), None)
+        if focus and group is not None and group.old and not self.old_open:
+            self.old_open = True
+            await self._draw_list()
+        self._redraw()
+        block = self.blocks.get(worker_id)
+        if block is None:
+            return
+        if focus:
+            self.focused_id = worker_id
+            block.focus()
+        else:
+            self.query_one("#list", VerticalScroll).scroll_to_widget(block, animate=False)
+        entry = block.entry(line)
+        if entry is not None:
+            entry.scroll_visible(animate=False)
+
+    def _redraw(self) -> None:
+        for worker in self._shown():
+            self._draw_worker(worker)
 
     def restore_focus(self) -> None:
         """Give the highlight back to the worker that had it, or to the top line."""

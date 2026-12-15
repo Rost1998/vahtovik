@@ -203,6 +203,72 @@ def test_the_filter_line_shows_only_the_roles_and_statuses_chosen(project, monke
     asyncio.run(run())
 
 
+def test_the_search_works_as_in_vim(project, monkeypatch):
+    from textual.widgets import Input
+
+    from vahtovik import board_page
+
+    cfg, state, _claude = project.load()
+    made = {key: workers.create(cfg, state, "r1", key, f"{key.title()} task", "person")
+            for key in ("alpha", "beta", "gamma")}
+    state.add_watch(made["alpha"]["id"], made["beta"]["id"])
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI", summaries.RETRY))
+
+    def bar(app) -> str:
+        if not app.query_one("#searchbar").has_class("shown"):
+            return ""
+        return " ".join(" ".join(_text(w.content).split()) if not isinstance(w, Input) else w.value
+                        for w in app.query_one("#searchbar").children if w.display).strip()
+
+    def at(app) -> str:
+        return app.focused.worker_id if isinstance(app.focused, board_app.WorkerBlock) else type(app.focused).__name__
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        async with app.run_test(size=(140, 60)) as pilot:
+            await _until(pilot, lambda: _drawn(app))
+            order = list(app.blocks)
+            await pilot.press("slash", *"task")  # the matches are marked as it is typed; the highlight stays
+            assert isinstance(app.focused, board_app.SearchInput) and app.current == (order[0], 1, 0)
+            await pilot.press("enter")
+            assert at(app) == order[0] and bar(app) == "/ task [1/3]"
+            await pilot.press("n")
+            assert at(app) == order[1] and bar(app) == "/ task [2/3]"
+            await pilot.press("n", "n")
+            assert at(app) == order[0] and bar(app) == "/ task search hit BOTTOM, continuing at TOP [1/3]"
+            await pilot.press("N")
+            assert at(app) == order[2] and bar(app) == "/ task search hit TOP, continuing at BOTTOM [3/3]"
+            await pilot.press("escape")  # as :nohlsearch
+            assert bar(app) == "" and app.current is None and at(app) == order[2]
+            await pilot.press("n")  # from the highlighted worker, its own match first
+            assert at(app) == order[2] and bar(app) == "/ task [3/3]"
+            await pilot.press("slash", *"beta", "enter")  # the beta worker's own lines, and alpha's watch line
+            landed = at(app)
+            assert app.current[0] == landed and landed in (made["alpha"]["id"], made["beta"]["id"])
+            found = app._all_matches(board_app.Search("beta"))
+            assert [(m[3], m[1]) for m in found if m[3] == made["alpha"]["id"]] == [(made["alpha"]["id"], 3)]
+            await pilot.press("slash", *"BETA", "enter")  # a capital letter: the case counts
+            assert bar(app) == "/ BETA E486: Pattern not found: BETA"
+            await pilot.press("slash", "enter")  # an empty pattern: the last search again
+            assert bar(app) == "/ BETA E486: Pattern not found: BETA"
+            await pilot.press("slash", "up", "up")
+            assert app.query_one("#search-input", Input).value == "beta"
+            await pilot.press("escape")  # gives the typing up: the highlight goes back
+            assert at(app) == landed and bar(app) == "/ BETA"
+            await pilot.press("escape", "question_mark", *"task", "enter")  # up the list
+            place = order.index(landed)
+            assert (at(app), bar(app)) == ((order[place - 1], f"? task [{place}/3]") if place else
+                                           (order[2], "? task search hit TOP, continuing at BOTTOM [3/3]"))
+            app.open_worker(order[0])
+            await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen)
+                         and isinstance(app.focused, Input) and app.focused.id == "tell")
+            await pilot.press("slash", "n")  # on a worker's page, typed into the Tell bar
+            assert app.screen.query_one("#tell", Input).value == "/n"
+            await pilot.press("escape", "q")
+
+    asyncio.run(run())
+
+
 def test_a_text_being_written_turns_and_shows_once_it_comes(project, monkeypatch):
     cfg, state, _claude = project.load()
     row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
