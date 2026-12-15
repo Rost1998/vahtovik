@@ -155,6 +155,54 @@ def test_the_watch_lines_show_two_workers_at_once_and_jump_to_the_one_chosen(pro
     asyncio.run(run())
 
 
+def test_the_filter_line_shows_only_the_roles_and_statuses_chosen(project, monkeypatch):
+    project.role("r2")
+    cfg, state, _claude = project.load()
+    made = _workers(cfg, state)
+    other = workers.create(cfg, state, "r2", "other", "Other one", "person")
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+
+    def line(app) -> str:
+        return " ".join(" ".join(_text(w.content).split()) for w in app.query_one("#filter").children if w.display)
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        async with app.run_test(size=(140, 60)) as pilot:
+            await _until(pilot, lambda: _drawn(app))
+            assert line(app) == "show roles: all ▾ statuses: all ▾ 8 of 8 workers"
+            await pilot.press("r")
+            box = app.query_one(board_app.Choices)
+            assert app.query_one("#chooser").has_class("shown") and app.focused is box
+            assert [str(box.get_option_at_index(n).prompt).split() for n in range(box.option_count)] == [
+                ["r1", "7"], ["r2", "1"]]
+            box.highlighted = 1
+            await pilot.press("space")  # ticks r2
+            await _until(pilot, lambda: list(app.blocks) == [other["id"]])
+            assert _groups(app) == ["▌ running · background · 1"]
+            assert line(app) == "show roles: r2 ▾ statuses: all ▾ × clear 1 of 8 workers"
+            await pilot.press("escape")
+            assert not app.query_one("#chooser").has_class("shown") and app.focused.id == "filter-roles"
+            await pilot.press("s")
+            box.highlighted = board_app.STATUSES.index("waiting")
+            await pilot.press("enter")  # Enter ticks too: no r2 worker waits
+            await _until(pilot, lambda: not app.blocks)
+            assert "No workers match the filter. x clears it." in _text(app.query_one("#empty").content)
+            assert line(app) == "show roles: r2 ▾ statuses: waiting ▾ × clear 0 of 8 workers"
+            await pilot.press("x")
+            await _until(pilot, lambda: len(app.blocks) == 7)  # the old finished one stays folded
+            assert line(app) == "show roles: all ▾ statuses: all ▾ 8 of 8 workers"
+            assert app.focused.id == "filter-statuses"  # back from its closed list of choices
+            app.filter = board_app.Filter(statuses=frozenset({"finished"}))
+            await app._draw_list()
+            assert _groups(app) == ["▌ finished · 1", f"▸ {board.OLD} · 1   f: unfold"]
+            entry = board.Link(made["busy"]["id"], workers.name(made["busy"]), "running")
+            await app.jump(entry)
+            assert app.focused.id == "filter-statuses"  # hidden by the filter: the list does not move
+            await pilot.press("q")
+
+    asyncio.run(run())
+
+
 def test_a_text_being_written_turns_and_shows_once_it_comes(project, monkeypatch):
     cfg, state, _claude = project.load()
     row = workers.create(cfg, state, "r1", "busy", "Busy one", "person")
@@ -242,6 +290,10 @@ def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell
             await pilot.press("enter")
             assert app.query_one("#accounts").has_class("shown")
             order = list(app.blocks)
+            await pilot.press("down")  # the filter line first
+            assert isinstance(app.focused, board_app.FilterPart) and app.focused.kind == "roles"
+            await pilot.press("right")
+            assert app.focused.kind == "statuses"
             await pilot.press("down")
             assert app.focused is app.blocks[order[0]]
             await pilot.press("down", "down", "up")

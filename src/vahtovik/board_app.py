@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import colorsys
 import time
+from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from rich.console import Group as Lines
@@ -20,7 +22,8 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Static
+from textual.widgets import Footer, SelectionList, Static
+from textual.widgets.selection_list import Selection
 
 from . import board
 from .config import Config
@@ -32,6 +35,9 @@ WHY_SHOWN = 80  # characters of why a text could not be written
 WIDTHS = {"name": 40, "role": 24, "when": 14}  # the most the columns of the name line take
 WATCH_SHOWN = 2  # entries of a watch line shown at once: the box scrolls to the others
 FLASH = 1.5  # seconds a worker's block flashes after a jump to it
+FILTER_SHOWN = 40  # characters of the names chosen, on a part of the filter line
+STATUSES = tuple(status for _title, statuses in board.GROUPS for status in statuses)
+LIST_ACTIONS = {"accounts", "old", "choose", "clear_filter"}  # keys of the list, not of a worker's page
 HEALTH_COLOURS = {board.WELL: "#3fb950", board.LATE: "#d9a21b", board.DOWN: "#e5534b"}  # green, orange, red
 STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "waiting": "bold #d9a21b",
                  "maintenance": "bold #e5534b", "failed": "bold #e5534b", "finished": "bold #3fb950"}
@@ -174,11 +180,50 @@ def more_text(count: int, top: int) -> str:
     return "… " + ", ".join(parts) if parts else ""
 
 
-def column_widths(snapshot: board.Snapshot, old_shown: bool) -> dict[str, int]:
+def column_widths(groups: tuple[board.Group, ...], old_shown: bool) -> dict[str, int]:
     """The widths of the name line's columns: the longest of the workers shown, at most WIDTHS."""
-    shown = [w for g in snapshot.groups if old_shown or not g.old for w in g.workers]
+    shown = [w for g in groups if old_shown or not g.old for w in g.workers]
     return {column: min(most, max([len(getattr(w, column)) for w in shown] or [0]))
             for column, most in WIDTHS.items()}
+
+
+@dataclass(frozen=True)
+class Filter:
+    """Which workers the list shows: those of the roles and the statuses chosen; all, when none are."""
+    roles: frozenset[str] = frozenset()
+    statuses: frozenset[str] = frozenset()
+
+    def keeps(self, worker: board.Worker) -> bool:
+        return (not self.roles or worker.role in self.roles) and (not self.statuses or worker.status in self.statuses)
+
+    def __bool__(self) -> bool:
+        return bool(self.roles or self.statuses)
+
+
+def filtered(groups: tuple[board.Group, ...], chosen: Filter) -> tuple[board.Group, ...]:
+    """The groups with only the workers that the filter keeps; a group left with none is left out."""
+    found = []
+    for group in groups:
+        kept = tuple(w for w in group.workers if chosen.keeps(w))
+        if kept:
+            found.append(replace(group, workers=kept))
+    return tuple(found)
+
+
+def filter_text(kind: str, chosen: frozenset[str]) -> str:
+    """A part of the filter line, such as "roles: all ▾" or "statuses: running, waiting ▾"."""
+    names = ", ".join(sorted(chosen, key=lambda name: (STATUSES.index(name) if name in STATUSES else 0, name)))
+    if len(names) > FILTER_SHOWN:
+        names = names[:FILTER_SHOWN - 1] + "…"
+    return f"{kind}: {names or 'all'} ▾"
+
+
+def choices(kind: str, groups: tuple[board.Group, ...], chosen: frozenset[str]) -> list[tuple[str, int]]:
+    """What a filter's list of choices offers, with how many workers of the list have each: the roles of the
+    workers, and those chosen before; or all the statuses, in the order of the groups."""
+    counts = Counter(w.role if kind == "roles" else w.status for g in groups for w in g.workers)
+    names = sorted(set(counts) | chosen) if kind == "roles" else list(STATUSES)
+    return [(name, counts.get(name, 0)) for name in names]
 
 
 MOVES = [Binding("down", "app.move(1)", "next", show=False), Binding("up", "app.move(-1)", "previous", show=False)]
@@ -194,6 +239,36 @@ class LimitsLine(Static):
 
     def on_focus(self) -> None:
         self.app.focused_id = None
+
+
+class FilterPart(Static):
+    """A part of the filter line: `roles` and `statuses` open their lists of choices, and `× clear` clears the
+    filter. The left and right arrows move between the parts."""
+    can_focus = True
+    BINDINGS = [Binding("enter", "use", show=False), Binding("left", "app.filter_step(-1)", show=False),
+                Binding("right", "app.filter_step(1)", show=False), *MOVES]
+
+    def __init__(self, kind: str):
+        super().__init__("", id=f"filter-{kind}", classes="part")
+        self.kind = kind
+
+    def on_focus(self) -> None:
+        self.app.focused_id = None
+
+    async def on_click(self, event: events.Click) -> None:
+        event.stop()
+        await self.action_use()
+
+    async def action_use(self) -> None:
+        if self.kind == "clear":
+            await self.app.action_clear_filter()
+        else:
+            self.app.action_choose(self.kind)
+
+
+class Choices(SelectionList):
+    """A filter's list of choices, under the filter line: Space or Enter ticks or unticks, Escape closes it."""
+    BINDINGS = [Binding("escape", "app.close_choices", "close")]
 
 
 class GroupTitle(Static):
@@ -379,6 +454,17 @@ class BoardApp(App):
     #health.shown { display: block; }
     #accounts { height: auto; padding: 0 1 0 3; display: none; }
     #accounts.shown { display: block; }
+    #filter { height: 1; padding: 0 1; }
+    #filter > .label { width: 6; color: $text-muted; }
+    #filter > .part { width: auto; margin-right: 3; }
+    #filter > .part:focus { background: $boost; }
+    #filter-clear { display: none; }
+    #filter-clear.shown { display: block; }
+    #count { width: 1fr; text-align: right; color: $text-muted; }
+    #chooser { height: auto; display: none; }
+    #chooser.shown { display: block; }
+    #choices { width: auto; min-width: 30; max-width: 60; height: auto; max-height: 14; }
+    #choices-hint { color: $text-muted; padding: 0 1; }
     #list { height: 1fr; }
     .group { margin-top: 1; padding: 0 1; background: $boost; text-style: bold; }
     .group.old { color: $text-muted; }
@@ -389,6 +475,9 @@ class BoardApp(App):
         Binding("q", "quit", "quit"),
         Binding("a", "accounts", "each account"),
         Binding("f", "old", "old finished"),
+        Binding("r", "choose('roles')", "roles"),
+        Binding("s", "choose('statuses')", "statuses"),
+        Binding("x", "clear_filter", "clear filter", show=False),
         Binding("ctrl+c", "quit", show=False, priority=True),
     ]
 
@@ -409,16 +498,29 @@ class BoardApp(App):
         self.top: tuple | None = None  # what the top line shows, to draw it again only when that changed
         self.old_open = False
         self.frame = 0
+        self.filter = Filter()
+        self.groups: tuple[board.Group, ...] = ()  # the snapshot's groups, with the workers the filter keeps
+        self.choosing: str | None = None  # the filter whose list of choices is open: "roles" or "statuses"
 
     def compose(self) -> ComposeResult:
         yield LimitsLine(limits_line(None), id="limits")
         yield Static("", id="health")
         yield Static("", id="accounts")
+        with Horizontal(id="filter"):
+            yield Static("show", classes="label")
+            yield FilterPart("roles")
+            yield FilterPart("statuses")
+            yield FilterPart("clear")
+            yield Static("", id="count")
+        with Vertical(id="chooser"):
+            yield Choices(id="choices")
+            yield Static("Space or Enter: tick or untick · Escape: close", id="choices-hint")
         with VerticalScroll(id="list"):
             yield Static("reading...", id="empty")
         yield Footer()
 
     def on_mount(self) -> None:
+        self._draw_filter()
         self.query_one("#limits", LimitsLine).focus()
         self.set_interval(REFRESH, self.read)
         self.set_interval(SPIN, self.spin)
@@ -480,22 +582,26 @@ class BoardApp(App):
         snapshot = self.snapshot
         if snapshot is None:
             return
+        self.groups = filtered(snapshot.groups, self.filter)
+        self._draw_filter()
         key = (self.old_open, tuple((g.title, tuple((w.id, tuple(link.id for link in w.watching),
                                                      tuple(link.id for link in w.watched_by)) for w in g.workers))
-                                    for g in snapshot.groups))
-        widths = column_widths(snapshot, self.old_open)
+                                    for g in self.groups))
+        widths = column_widths(self.groups, self.old_open)
         if key != self.layout_key or widths != self.widths:
             self.layout_key, self.widths = key, widths
-            await self._build(snapshot)
+            await self._build()
         for worker in self._shown():
             self._draw_worker(worker)
 
-    async def _build(self, snapshot: board.Snapshot) -> None:
-        """Build the list again: its group titles and a block for each worker shown."""
+    async def _build(self) -> None:
+        """Build the list again: its group titles and a block for each worker shown. The highlight goes back to
+        the worker that had it, unless it is outside the list, such as on the filter line."""
         container = self.query_one("#list", VerticalScroll)
+        outside = self.focused is not None and container not in self.focused.ancestors_with_self
         widgets: list[Static] = []
         self.blocks = {}
-        for group in snapshot.groups:
+        for group in self.groups:
             widgets.append(GroupTitle(group.title, len(group.workers), group.old, self.old_open))
             if group.old and not self.old_open:
                 continue
@@ -503,15 +609,28 @@ class BoardApp(App):
                 self.blocks[worker.id] = WorkerBlock(worker)
                 widgets.append(self.blocks[worker.id])
         if not widgets:
-            widgets.append(Static("No workers.", id="empty"))
+            hidden = self.snapshot is not None and self.snapshot.groups
+            widgets.append(Static("No workers match the filter. x clears it." if hidden else "No workers.",
+                                  id="empty"))
         await container.remove_children()
         await container.mount_all(widgets)
-        self.restore_focus()
+        if not outside:
+            self.restore_focus()
 
     def _shown(self) -> list[board.Worker]:
-        if self.snapshot is None:
-            return []
-        return [w for g in self.snapshot.groups if self.old_open or not g.old for w in g.workers]
+        return [w for g in self.groups if self.old_open or not g.old for w in g.workers]
+
+    def _draw_filter(self) -> None:
+        """The filter line: what each filter keeps, and how many of the workers the list shows."""
+        for kind in ("roles", "statuses"):
+            self.query_one(f"#filter-{kind}", FilterPart).update(filter_text(kind, getattr(self.filter, kind)))
+        clear = self.query_one("#filter-clear", FilterPart)
+        clear.update("× clear")
+        clear.set_class(bool(self.filter), "shown")
+        if self.snapshot is not None:
+            total = sum(len(g.workers) for g in self.snapshot.groups)
+            shown = sum(len(g.workers) for g in self.groups)
+            self.query_one("#count", Static).update(f"{shown} of {total} worker{'' if total == 1 else 's'}")
 
     def _draw_worker(self, worker: board.Worker) -> None:
         block = self.blocks.get(worker.id)
@@ -534,14 +653,72 @@ class BoardApp(App):
 
     # keys and clicks
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """The list's own keys do nothing on a worker's page."""
+        return not (action in LIST_ACTIONS and self.screen is not self.screen_stack[0])
+
     def action_accounts(self) -> None:
         self.query_one("#accounts", Static).toggle_class("shown")
 
     def action_move(self, step: int) -> None:
-        """Move the highlight from the top line through the workers, in the order the list shows them."""
-        order = [self.query_one("#limits", LimitsLine), *self.blocks.values()]
-        at = order.index(self.focused) if self.focused in order else 0
+        """Move the highlight from the top line, through the filter line, through the workers, in the order the
+        list shows them."""
+        order = [self.query_one("#limits", LimitsLine), self.query_one("#filter-roles", FilterPart),
+                 *self.blocks.values()]
+        at = 1 if isinstance(self.focused, FilterPart) else order.index(self.focused) if self.focused in order else 0
         order[max(0, min(len(order) - 1, at + step))].focus()
+
+    def action_filter_step(self, step: int) -> None:
+        """Move the highlight between the parts of the filter line."""
+        parts = [part for part in self.query(FilterPart) if part.display]
+        if self.focused in parts:
+            parts[max(0, min(len(parts) - 1, parts.index(self.focused) + step))].focus()
+
+    def action_choose(self, kind: str) -> None:
+        """Open a filter's list of choices under the filter line, or close it if it is open."""
+        if self.choosing == kind:
+            self.action_close_choices()
+            return
+        self.choosing = kind
+        chosen = getattr(self.filter, kind)
+        offered = choices(kind, self.snapshot.groups if self.snapshot else (), chosen)
+        width = max([len(name) for name, _ in offered] or [0])
+        box = self.query_one("#choices", Choices)
+        box.clear_options()
+        box.add_options([Selection(Line(f"{name.ljust(width)}  ") + Line(str(count), style="dim"), name,
+                                   name in chosen) for name, count in offered])
+        box.border_title = kind
+        box.highlighted = 0 if offered else None
+        part = self.query_one(f"#filter-{kind}", FilterPart)
+        chooser = self.query_one("#chooser", Vertical)
+        chooser.styles.padding = (0, 0, 0, max(0, part.region.x - 1))
+        chooser.add_class("shown")
+        box.focus()
+
+    def action_close_choices(self, back: bool = True) -> None:
+        """Close the list of choices; `back`: the highlight goes back to its part of the filter line."""
+        kind, self.choosing = self.choosing, None
+        self.query_one("#chooser", Vertical).remove_class("shown")
+        if kind and back:
+            self.query_one(f"#filter-{kind}", FilterPart).focus()
+
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        """The list of choices closes when the highlight goes elsewhere than to it or to the filter line."""
+        if self.choosing and not isinstance(event.widget, (Choices, FilterPart)):
+            self.action_close_choices(back=False)
+
+    async def on_selection_list_selected_changed(self, event: SelectionList.SelectedChanged) -> None:
+        if self.choosing:
+            self.filter = replace(self.filter, **{self.choosing: frozenset(event.selection_list.selected)})
+            await self._draw_list()
+
+    async def action_clear_filter(self) -> None:
+        if self.choosing:
+            self.action_close_choices()
+        self.filter = Filter()
+        await self._draw_list()
+        if isinstance(self.focused, FilterPart) and not self.focused.display:
+            self.query_one("#filter-roles", FilterPart).focus()
 
     def restore_focus(self) -> None:
         """Give the highlight back to the worker that had it, or to the top line."""
@@ -553,10 +730,11 @@ class BoardApp(App):
     async def jump(self, link: board.Link) -> None:
         """Go to a worker in the list, from a watch line: unfold the old finished workers if it is one of them,
         scroll to it, give it the highlight, and let its block flash for FLASH seconds."""
-        groups = self.snapshot.groups if self.snapshot else ()
-        group = next((g for g in groups if any(w.id == link.id for w in g.workers)), None)
+        group = next((g for g in self.groups if any(w.id == link.id for w in g.workers)), None)
         if group is None:
-            self.notify(f"{link.name} is not in this list", severity="warning")
+            listed = self.snapshot and any(w.id == link.id for g in self.snapshot.groups for w in g.workers)
+            self.notify(f"{link.name} is hidden by the filter: x clears it" if listed
+                        else f"{link.name} is not in this list", severity="warning")
             return
         if group.old and not self.old_open:
             self.old_open = True
