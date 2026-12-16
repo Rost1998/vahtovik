@@ -3,27 +3,37 @@
 The interface's own thread only draws. A thread of its own reads a snapshot every REFRESH seconds and asks for
 the AI texts it needs, which a pool of threads writes (board.Board). A timer every SPIN seconds turns the marks of
 the texts being written and shows the texts that have come: a worker's block is drawn again only when what it
-shows changed, and the list is built again only when a worker moved, came or went. The sign on the top line swaps
-at each good read, green while all is well (board.health), so a list that stopped shows a still sign."""
+shows changed. The workers are one widget, WorkerList, that keeps each worker's lines as drawn and puts on the
+screen only the lines in sight: with a widget for each part of each worker, every key and every frame took longer
+the more workers there were. The sign on the top line swaps at each good read, green while all is well
+(board.health), so a list that stopped shows a still sign."""
 
 from __future__ import annotations
 
+import bisect
 import colorsys
 import functools
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from rich.console import Group as Lines
 from rich.console import RenderableType
+from rich.segment import Segment
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text as Line
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.color import Color
+from textual.containers import Horizontal, Vertical
+from textual.geometry import Size
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Footer, Input, SelectionList, Static
 from textual.widgets.selection_list import Selection
@@ -37,6 +47,7 @@ SPINNER = "|/-\\"
 WHY_SHOWN = 80  # characters of why a text could not be written
 WIDTHS = {"name": 40, "role": 24, "when": 14}  # the most the columns of the name line take
 WATCH_SHOWN = 2  # entries of a watch line shown at once: the box scrolls to the others
+ENTRY_X = 17  # where a watch line's entries begin: after the worker's margin, the watch line's, and the label
 FLASH = 1.5  # seconds a worker's block flashes after a jump to it
 FILTER_SHOWN = 40  # characters of the names chosen, on a part of the filter line
 STATUSES = tuple(status for _title, statuses in board.GROUPS for status in statuses)
@@ -336,185 +347,431 @@ class SearchInput(Input):
                 Binding("down", "app.search_history(1)", "later", show=False)]
 
 
-class GroupTitle(Static):
-    def __init__(self, title: str, count: int, old: bool, open_: bool):
-        self.old = old
-        if old:
-            text = f"{'▾' if open_ else '▸'} {title} · {count}   f: {'fold' if open_ else 'unfold'}"
-        else:
-            text = f"▌ {title} · {count}"
-        super().__init__(text, classes="group old" if old else "group")
+@dataclass(eq=False)
+class Row:
+    """A part of the list: a group's title, a worker's block, or a note such as "No workers.". It keeps its lines
+    as drawn, without the highlight, and what each line is: "margin" (the empty line above it), "title", "note",
+    "lines" (the worker's three lines), or for its watch lines ("entry", n) for its n-th entry, counting both
+    lines, ("more", w) and ("none", w) for watch line w's more line and its "—"."""
+    kind: str  # "title", "worker" or "note"
+    key: str  # the worker's id, the group's title, or "note"
+    group: board.Group | None = None
+    worker: board.Worker | None = None
+    note: str = ""
+    start: int = 0  # its first line in the list
+    strips: list[Strip] = field(default_factory=list)
+    kinds: list = field(default_factory=list)
+    shown: tuple | None = None  # what the worker's lines show, to draw them again only when that changed
+    render: Callable[[], RenderableType] | None = None  # the worker's three lines
+    found: re.Pattern | None = None  # the search whose matches are marked
+    current: tuple[int, int] | None = None  # the current match in it: (line, number in the line)
 
-    async def on_click(self) -> None:
-        if self.old:
-            await self.app.run_action("old")
 
+class WorkerList(ScrollView, can_focus=True):
+    """The workers, as one widget that draws only the lines in sight: a widget for each part of each worker made
+    every key slow once there were many workers. The highlight is on a worker, or on an entry of its watch lines.
+    The arrows move it; the right arrow moves into the watch lines, and the left arrow or Escape back. Enter or a
+    click opens a worker's page; on an entry, they jump to its worker. The mouse wheel over a watch line's entries
+    scrolls them one at a time, and a click on its more line shows the next ones."""
 
-class WatchEntry(Static):
-    """Another worker in a watch line: Enter or a click jumps to it in the list."""
-    can_focus = True
-    BINDINGS = [Binding("enter", "jump", "jump to it"), Binding("up", "step(-1)", show=False),
-                Binding("down", "step(1)", show=False), Binding("left", "leave", "back", show=False),
+    BINDINGS = [Binding("down", "move(1)", "next", show=False), Binding("up", "move(-1)", "previous", show=False),
+                Binding("enter", "open", "open", show=False), Binding("enter", "jump", "jump to it"),
+                Binding("right", "watches", "watches"), Binding("left", "leave", "back", show=False),
                 Binding("escape", "leave", "back")]
 
-    def __init__(self, link: board.Link, width: int):
-        super().__init__(link_line(link, width), classes="entry")  # its worker from the start, before a draw
-        self.link = link
+    def __init__(self, note: str, **kwargs):
+        super().__init__(**kwargs)
+        self.rows: list[Row] = [Row("note", "note", note=note)]
+        self.by_key: dict[str, Row] = {}  # the workers' rows, by worker id
+        self.starts: list[int] = []  # the first line of each row
+        self.cursor: str | None = None  # the worker with the highlight
+        self.entry: int | None = None  # the entry of its watch lines with the highlight; None: the worker itself
+        self.tops: dict[tuple[str, int], int] = {}  # the first entry in sight of each watch line: (worker id, w)
+        self.flashing: set[str] = set()
+        self.styles_for: str | None = None  # the theme of self.colours
+        self.colours: dict[str, Style] = {}
 
-    def block(self) -> WorkerBlock:
-        return next(widget for widget in self.ancestors if isinstance(widget, WorkerBlock))
+    # what it shows
 
-    def on_focus(self) -> None:
-        self.app.focused_id = self.block().worker_id
+    def ids(self) -> list[str]:
+        """The workers shown, in the list's order."""
+        return [row.key for row in self.rows if row.kind == "worker"]
 
-    async def on_click(self, event: events.Click) -> None:
-        event.stop()  # not the click on the worker, which opens its page
-        await self.action_jump()
+    def set_rows(self, groups: tuple[board.Group, ...], old_open: bool, note: str | None) -> None:
+        """The groups to show: their titles and their workers, but those of the old group while it is folded."""
+        rows = []
+        for group in groups:
+            rows.append(self._title(group, old_open))
+            if group.old and not old_open:
+                continue
+            for worker in group.workers:
+                row = self.by_key.get(worker.id) or Row("worker", worker.id)
+                row.worker = worker
+                rows.append(row)
+        if note is not None:
+            rows.append(Row("note", "note", note=note))
+        self.rows = rows
+        self.by_key = {row.key: row for row in rows if row.kind == "worker"}
+        for row in rows:
+            if row.kind != "worker":  # a worker's block is drawn when what it shows changed (draw)
+                self._render(row)
+        if self.cursor in self.by_key and self.entry is not None and self.entry >= len(self._links(self.cursor)):
+            self.entry = None
+            self.refresh_bindings()
+        self._place()
 
-    async def action_jump(self) -> None:
-        await self.app.jump(self.link)
-
-    def action_step(self, step: int) -> None:
-        self.block().step_entry(self, step)
-
-    def action_leave(self) -> None:
-        self.block().focus()
-
-
-class WatchScroll(VerticalScroll):
-    """A watch line's entries, WATCH_SHOWN at once. The mouse wheel scrolls them one at a time, and the list once
-    they can scroll no further that way."""
-    can_focus = False
-
-    def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        self._wheel(event, 1)
-
-    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
-        self._wheel(event, -1)
-
-    def _wheel(self, event: events.MouseEvent, step: int) -> None:
-        event.prevent_default()  # not Textual's own scrolling, by several lines
-        target = round(self.scroll_y) + step
-        if 0 <= target <= self.max_scroll_y:
-            self.scroll_to(y=target, animate=False)
-            event.stop()
-
-    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
-        super().watch_scroll_y(old_value, new_value)
-        if isinstance(self.parent, Vertical) and isinstance(self.parent.parent, WatchLine):
-            self.parent.parent.draw_more(round(new_value))
-
-
-class MoreLine(Static):
-    """How many entries are out of sight. A click shows the next ones, and the first ones again at the end."""
-
-    def on_click(self, event: events.Click) -> None:
-        event.stop()
-        box = self.parent.query_one(WatchScroll)
-        if box.scroll_y >= box.max_scroll_y:
-            box.scroll_home(animate=False)
-        else:
-            box.scroll_to(y=min(box.max_scroll_y, round(box.scroll_y) + WATCH_SHOWN), animate=False)
-
-
-class WatchLine(Horizontal):
-    """One of a worker's two watch lines: its label, the other workers, and how many of them are out of sight."""
-
-    def __init__(self, label: str, links: tuple[board.Link, ...], width: int):
-        super().__init__(classes="watchline")
-        self.label, self.links, self.width = label, links, width
-
-    def compose(self) -> ComposeResult:
-        yield Static(Line(self.label, style="dim"), classes="label")
-        with Vertical(classes="box"):
-            if not self.links:
-                yield Static(Line("—", style="dim"))
-                return
-            box = WatchScroll()
-            box.styles.height = min(len(self.links), WATCH_SHOWN)
-            with box:
-                for link in self.links:
-                    yield WatchEntry(link, self.width)
-            if len(self.links) > WATCH_SHOWN:
-                yield MoreLine(more_text(len(self.links), 0), classes="more")
-
-    def draw(self, links: tuple[board.Link, ...], width: int, found: re.Pattern | None = None,
-             current: int | None = None, current_number: int = 0) -> bool:
-        """Draw the entries again, as their workers' statuses change: the same workers, as the list is built again
-        when the watches change. With a search, its matches are marked; `current`: the entry with the current
-        match, and `current_number` its number in the entry. False while its entries are not all there yet."""
-        self.links = links
-        entries = list(self.query(WatchEntry))
-        if len(entries) != len(links):
+    def draw(self, worker: board.Worker, shown: tuple, render: Callable[[], RenderableType],
+             found: re.Pattern | None, current: tuple[int, int] | None) -> bool:
+        """Draw a worker's block again, when what it shows changed. False when the worker is not shown."""
+        row = self.by_key.get(worker.id)
+        if row is None:
             return False
-        for number, (entry, link) in enumerate(zip(entries, links)):
-            entry.link = link
-            line = link_line(link, width)
-            mark_matches(line, found, current_number if number == current else None)
-            entry.update(line)
+        if shown == row.shown:
+            return True
+        row.shown, row.worker, row.render, row.found, row.current = shown, worker, render, found, current
+        self._render_again(row)
         return True
 
-    def draw_more(self, top: int) -> None:
-        for more in self.query(MoreLine):
-            more.update(more_text(len(self.links), top))
+    def _title(self, group: board.Group, old_open: bool) -> Row:
+        row = Row("title", group.title, group=group)
+        if group.old:
+            row.note = f"{'▾' if old_open else '▸'} {group.title} · {len(group.workers)}   " \
+                       f"f: {'fold' if old_open else 'unfold'}"
+        else:
+            row.note = f"▌ {group.title} · {len(group.workers)}"
+        return row
 
+    def _render_again(self, row: Row) -> None:
+        count = len(row.strips)
+        self._render(row)
+        if len(row.strips) != count:
+            self._place()
+        else:
+            self.refresh_lines(row.start, count)
 
-class WorkerBlock(Vertical):
-    """A worker in the list: its three lines and its two watch lines. The arrows move the highlight to it, Enter or
-    a click opens its page, and the right arrow moves into its watch lines."""
-    can_focus = True
-    BINDINGS = [Binding("enter", "open", "open", show=False), Binding("right", "watches", "watches"), *MOVES]
+    def _render(self, row: Row) -> None:
+        """Draw a row's lines at the list's width; nothing until the list has one."""
+        width = self.size.width
+        if width <= 0:
+            return
+        if row.kind == "title":
+            line = Line(" " + row.note, style="bold dim" if row.group.old else "bold", no_wrap=True,
+                        overflow="ellipsis")
+            row.strips, row.kinds = [Strip.blank(width), self._strip(line, width)], ["margin", "title"]
+            return
+        if row.kind == "note":
+            line = Line("  " + row.note, style="dim", no_wrap=True, overflow="ellipsis")
+            row.strips, row.kinds = [Strip.blank(width), self._strip(line, width), Strip.blank(width)], \
+                ["margin", "note", "margin"]
+            return
+        if row.render is None:
+            row.strips, row.kinds = [], []
+            return
+        console = self.app.console
+        options = console.options.update(width=max(1, width - 3), height=None)
+        strips, kinds = [Strip.blank(width)], ["margin"]
+        for segments in console.render_lines(row.render(), options, pad=True):
+            strips.append(Strip([Segment("  "), *segments]).adjust_cell_length(width))
+            kinds.append("lines")
+        worker, names, number = row.worker, links_width(row.worker), 0
+        for which, (label, links) in enumerate((("watching:", worker.watching), ("watched by:", worker.watched_by))):
+            top = self._top(worker.id, which)
+            if not links:
+                strips.append(self._watch_strip(label, Line("—", style="dim"), width))
+                kinds.append(("none", which))
+            for index in range(top, min(len(links), top + WATCH_SHOWN)):
+                line = link_line(links[index], names)
+                at = row.current if row.current and row.current[0] == 3 + number + index else None
+                mark_matches(line, row.found, at[1] if at else None)
+                strips.append(self._watch_strip(label if index == top else "", line, width))
+                kinds.append(("entry", number + index))
+            if len(links) > WATCH_SHOWN:
+                strips.append(self._watch_strip("", Line(more_text(len(links), top), style="dim"), width))
+                kinds.append(("more", which))
+            number += len(links)
+        row.strips, row.kinds = strips, kinds
 
-    def __init__(self, worker: board.Worker):
-        super().__init__(classes="worker")
-        self.worker_id, self.worker = worker.id, worker
-        self.shown: tuple | None = None  # what it shows, to redraw only when that changed
+    def _strip(self, line: Line, width: int) -> Strip:
+        console = self.app.console
+        [segments] = console.render_lines(line, console.options.update(width=max(1, width - 1), height=None,
+                                                                         no_wrap=True), pad=True)
+        return Strip(segments).adjust_cell_length(width)
 
-    def compose(self) -> ComposeResult:
-        yield Static("", classes="lines")
-        width = links_width(self.worker)
-        yield WatchLine("watching:", self.worker.watching, width)
-        yield WatchLine("watched by:", self.worker.watched_by, width)
+    def _watch_strip(self, label: str, content: Line, width: int) -> Strip:
+        """A line of a watch line: its label on its first line, then an entry, the more line or "—"."""
+        line = Line("    ") + Line(fit(label, ENTRY_X - 4), style="dim") + content
+        line.no_wrap, line.overflow = True, "ellipsis"
+        return self._strip(line, width)
 
-    def draw(self, worker: board.Worker, lines: RenderableType, found: re.Pattern | None = None,
-             current: tuple[int, int] | None = None) -> bool:
-        """Draw the block, with the matches of a search marked in its watch lines; `current`: the current match,
-        as (line, number in the line), the watch lines' entries counting after the three lines. False while its
-        parts are not all there yet, so that the next tick draws it again: the timer may come while the list is
-        built, after the block has its watch lines and before they have their entries."""
-        parts, watch_lines = self.query(".lines"), self.query(WatchLine)
-        if not parts or len(watch_lines) != 2:
-            return False
-        self.worker = worker
-        parts.first(Static).update(lines)
-        width = links_width(worker)
-        line, number = current or (-1, 0)
-        drawn = [watch_lines[0].draw(worker.watching, width, found, line - 3, number),
-                 watch_lines[1].draw(worker.watched_by, width, found, line - 3 - len(worker.watching), number)]
-        return all(drawn)
+    def _place(self) -> None:
+        """Where each row begins, and how long the list is; then draw what is in sight again."""
+        line, self.starts = 0, []
+        for row in self.rows:
+            row.start = line
+            self.starts.append(line)
+            line += len(row.strips)
+        self.virtual_size = Size(self.size.width, line)
+        self.refresh()
 
-    def entry(self, line: int) -> WatchEntry | None:
-        """The watch lines' entry that a search's line number names: the entries count after the three lines."""
-        entries = list(self.query(WatchEntry))
-        return entries[line - 3] if 3 <= line < 3 + len(entries) else None
+    def on_resize(self) -> None:
+        for row in self.rows:
+            self._render(row)
+        self._place()
+
+    # drawing the lines in sight
+
+    def render_line(self, y: int) -> Strip:
+        width, line = self.size.width, self.scroll_offset.y + y
+        found = self._at(line)
+        if found is None:
+            return Strip.blank(width, self.rich_style)
+        row, local = found
+        return self._highlighted(row, row.strips[local], row.kinds[local]).adjust_cell_length(width).apply_style(
+            self.rich_style)
+
+    def _at(self, line: int) -> tuple[Row, int] | None:
+        """The row at a line of the list, and the line's number in the row."""
+        at = bisect.bisect_right(self.starts, line) - 1
+        if at < 0 or at >= len(self.rows) or line - self.rows[at].start >= len(self.rows[at].strips):
+            return None
+        return self.rows[at], line - self.rows[at].start
+
+    def _highlighted(self, row: Row, strip: Strip, kind) -> Strip:
+        """A line with the backgrounds: the group titles', the highlight's, and a flashing worker's."""
+        colours = self._colours()
+        if kind == "margin":
+            return strip
+        if kind == "title":
+            return strip.apply_style(colours["boost"])
+        if row.kind != "worker":
+            return strip
+        chosen = self.has_focus and row.key == self.cursor
+        if chosen and self.entry is not None and kind == ("entry", self.entry) and strip.cell_length > ENTRY_X:
+            left, right = strip.divide([ENTRY_X, strip.cell_length - 1])[:2]
+            strip = Strip.join([left, right.apply_style(colours["entry"]), Strip.blank(1)])
+        if row.key in self.flashing:
+            return strip.apply_style(colours["flash"])
+        return strip.apply_style(colours["boost"]) if chosen else strip
+
+    def _colours(self) -> dict[str, Style]:
+        """The backgrounds, in the theme's colours, as the list's CSS had them: $boost for a group's title and the
+        worker with the highlight, $accent 40% on top for its entry, and $warning 45% for a flashing worker."""
+        if self.styles_for != self.app.theme:
+            variables = self.app.get_css_variables()
+            base = self.background_colors[1]
+            boost = base + Color.parse(variables["boost"])
+            self.colours = {
+                "boost": Style(bgcolor=boost.rich_color),
+                "entry": Style(bgcolor=(boost + Color.parse(variables["accent"]).multiply_alpha(0.4)).rich_color),
+                "flash": Style(bgcolor=(base + Color.parse(variables["warning"]).multiply_alpha(0.45)).rich_color)}
+            self.styles_for = self.app.theme
+        return self.colours
+
+    # the highlight
+
+    def select(self, worker_id: str, entry: int | None = None) -> None:
+        """Give the highlight to a worker, or to an entry of its watch lines, which then comes in sight in it."""
+        mode = (entry is None) != (self.entry is None)
+        self.cursor, self.entry = worker_id, entry
+        self.app.focused_id = worker_id
+        if entry is not None:
+            self._reveal(worker_id, entry)
+        if mode:
+            self.refresh_bindings()
+        self.refresh()
 
     def on_focus(self) -> None:
-        self.app.focused_id = self.worker_id
+        if self.cursor not in self.by_key:
+            ids = self.ids()
+            self.cursor, self.entry = (ids[0] if ids else None), None
+        self.app.focused_id = self.cursor
+        self.refresh()
 
-    def on_click(self) -> None:
-        self.action_open()
+    def on_blur(self) -> None:
+        self.refresh()
 
-    def action_open(self) -> None:
-        self.app.open_worker(self.worker_id)
+    def show(self, worker_id: str, local: int | None = None, center: bool = False) -> None:
+        """Scroll the list so that a worker's block is in sight, or one of its lines; or so it is in the middle."""
+        row = self.by_key.get(worker_id)
+        if row is None:
+            return
+        top, bottom = (row.start, row.start + len(row.strips)) if local is None else \
+            (row.start + local, row.start + local + 1)
+        height, now = self.size.height, round(self.scroll_offset.y)
+        if center:
+            y = (top + bottom) // 2 - height // 2
+        elif top < now:
+            y = top
+        elif bottom > now + height:
+            y = min(top, bottom - height)
+        else:
+            return
+        self.scroll_to(y=max(0, y), animate=False, immediate=True)
+
+    def reveal(self, worker_id: str, line: int) -> None:
+        """Bring a line of a worker in sight, as a search names it: its three lines count first, then the entries
+        of its watch lines."""
+        if line < 3:
+            self.show(worker_id)
+            return
+        self._reveal(worker_id, line - 3)
+        self._show_entry(worker_id, line - 3)
+
+    def _reveal(self, worker_id: str, entry: int) -> None:
+        """Scroll an entry's watch line so that the entry is in sight in it."""
+        worker = self.by_key[worker_id].worker
+        which, index = (0, entry) if entry < len(worker.watching) else (1, entry - len(worker.watching))
+        top = self._top(worker_id, which)
+        if index < top:
+            self._set_top(worker_id, which, index)
+        elif index >= top + WATCH_SHOWN:
+            self._set_top(worker_id, which, index - WATCH_SHOWN + 1)
+
+    def _show_entry(self, worker_id: str, entry: int) -> None:
+        row = self.by_key.get(worker_id)
+        if row is not None and ("entry", entry) in row.kinds:
+            self.show(worker_id, row.kinds.index(("entry", entry)))
+
+    def _top(self, worker_id: str, which: int) -> int:
+        worker = self.by_key[worker_id].worker
+        count = len(worker.watching if which == 0 else worker.watched_by)
+        return max(0, min(self.tops.get((worker_id, which), 0), count - WATCH_SHOWN))
+
+    def _set_top(self, worker_id: str, which: int, top: int) -> None:
+        if self.tops.get((worker_id, which), 0) != top:
+            self.tops[(worker_id, which)] = top
+            self._render_again(self.by_key[worker_id])
+
+    def _links(self, worker_id: str | None) -> tuple[board.Link, ...]:
+        row = self.by_key.get(worker_id) if worker_id else None
+        return (*row.worker.watching, *row.worker.watched_by) if row and row.worker else ()
+
+    def entry_link(self) -> board.Link | None:
+        """The worker of the entry with the highlight."""
+        links = self._links(self.cursor)
+        return links[self.entry] if self.entry is not None and self.entry < len(links) else None
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """The keys of a worker, or those of an entry: Escape on a worker is the list's, which hides a search."""
+        if action == "open":
+            return self.entry is None and self.cursor is not None
+        if action in ("jump", "leave"):
+            return self.entry is not None
+        if action == "watches":
+            return self.entry is None and bool(self._links(self.cursor))
+        return True
+
+    def action_move(self, step: int) -> None:
+        if self.entry is not None:
+            entry = max(0, min(len(self._links(self.cursor)) - 1, self.entry + step))
+            self.select(self.cursor, entry)
+            self._show_entry(self.cursor, entry)
+            return
+        ids = self.ids()
+        at = ids.index(self.cursor) if self.cursor in ids else -1
+        if at + step < 0:
+            self.app.query_one("#filter-roles").focus()  # above the workers: the filter line
+            return
+        if ids:
+            self.select(ids[min(len(ids) - 1, at + step)])
+            self.show(self.cursor)
 
     def action_watches(self) -> None:
-        entries = list(self.query(WatchEntry))
-        if entries:
-            entries[0].focus()
+        self.select(self.cursor, 0)
+        self._show_entry(self.cursor, 0)
 
-    def step_entry(self, entry: WatchEntry, step: int) -> None:
-        entries = list(self.query(WatchEntry))
-        entries[max(0, min(len(entries) - 1, entries.index(entry) + step))].focus()
+    def action_leave(self) -> None:
+        self.select(self.cursor)
+
+    def action_open(self) -> None:
+        self.app.open_worker(self.cursor)
+
+    async def action_jump(self) -> None:
+        link = self.entry_link()
+        if link is not None:
+            await self.app.jump(link)
+
+    def flash(self, worker_id: str) -> None:
+        """Let a worker's block flash for FLASH seconds, after a jump to it."""
+        self.flashing.add(worker_id)
+        self.refresh()
+
+        def done() -> None:
+            self.flashing.discard(worker_id)
+            self.refresh()
+        self.set_timer(FLASH, done)
+
+    # the mouse
+
+    async def on_click(self, event: events.Click) -> None:
+        found = self._at(round(self.scroll_offset.y) + event.y)
+        if found is None:
+            return
+        row, local = found
+        kind = row.kinds[local]
+        if row.kind == "title":
+            if row.group.old:
+                await self.app.run_action("old")
+            return
+        if row.kind != "worker" or kind == "margin":
+            return
+        if isinstance(kind, tuple) and kind[0] == "entry" and event.x >= ENTRY_X:
+            await self.app.jump(self._links(row.key)[kind[1]])
+        elif isinstance(kind, tuple) and kind[0] == "more" and event.x >= ENTRY_X:
+            self._page(row.key, kind[1])
+        else:
+            self.select(row.key)
+            self.app.open_worker(row.key)
+
+    def _page(self, worker_id: str, which: int) -> None:
+        """A click on a more line: the next entries, and the first ones again at the end."""
+        worker = self.by_key[worker_id].worker
+        last = len(worker.watching if which == 0 else worker.watched_by) - WATCH_SHOWN
+        top = self._top(worker_id, which)
+        self._set_top(worker_id, which, 0 if top >= last else min(last, top + WATCH_SHOWN))
+
+    def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        if not self._wheel(event, 1):
+            super()._on_mouse_scroll_down(event)
+
+    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        if not self._wheel(event, -1):
+            super()._on_mouse_scroll_up(event)
+
+    def _wheel(self, event: events.MouseEvent, step: int) -> bool:
+        """The wheel over a watch line's entries scrolls them one at a time, and the list once they can scroll no
+        further that way."""
+        found = self._at(round(self.scroll_offset.y) + event.y)
+        if found is None or event.x < ENTRY_X:
+            return False
+        row, local = found
+        kind = row.kinds[local]
+        if row.kind != "worker" or not (isinstance(kind, tuple) and kind[0] == "entry"):
+            return False
+        which = 0 if kind[1] < len(row.worker.watching) else 1
+        count = len(row.worker.watching if which == 0 else row.worker.watched_by)
+        target = self._top(row.key, which) + step
+        if not 0 <= target <= count - WATCH_SHOWN:
+            return False
+        self._set_top(row.key, which, target)
+        event.prevent_default()
+        event.stop()
+        return True
+
+    # for tests: what the list shows
+
+    def drawn(self, worker_id: str) -> list[tuple[object, str]]:
+        """A worker's lines as drawn, with what each one is, without the empty line above them."""
+        row = self.by_key[worker_id]
+        return [(kind, strip.text.rstrip()) for kind, strip in zip(row.kinds, row.strips) if kind != "margin"]
+
+    def titles(self) -> list[str]:
+        return [row.note for row in self.rows if row.kind == "title"]
+
+    def place(self, worker_id: str, kind) -> tuple[int, int]:
+        """Where a line of a worker is in sight, for a click: (x of its entry, y)."""
+        row = self.by_key[worker_id]
+        return ENTRY_X, row.start + row.kinds.index(kind) - round(self.scroll_offset.y)
 
 
 class BoardApp(App):
@@ -524,15 +781,7 @@ class BoardApp(App):
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     LimitsLine { height: auto; padding: 0 1; }
-    LimitsLine:focus, .worker:focus, .worker:focus-within { background: $boost; }
-    .worker.flash { background: $warning 45%; }
-    .watchline { height: auto; padding: 0 0 0 2; }
-    .watchline > .label { width: 13; }
-    .watchline > .box { width: 1fr; height: auto; }
-    WatchScroll { scrollbar-size-vertical: 0; }
-    .entry { height: 1; }
-    .entry:focus { background: $accent 40%; }
-    .more { color: $text-muted; }
+    LimitsLine:focus { background: $boost; }
     #health { height: auto; padding: 0 1; display: none; text-align: right; }
     #health.shown { display: block; }
     #accounts { height: auto; padding: 0 1 0 3; display: none; }
@@ -557,10 +806,6 @@ class BoardApp(App):
     #search-shown.shown { display: block; }
     #search-message { width: auto; padding: 0 0 0 2; }
     #list { height: 1fr; }
-    .group { margin-top: 1; padding: 0 1; background: $boost; text-style: bold; }
-    .group.old { color: $text-muted; }
-    .worker { height: auto; padding: 0 1 0 2; margin-top: 1; }
-    #empty { padding: 1 2; color: $text-muted; }
     """
     BINDINGS = [
         Binding("q", "quit", "quit"),
@@ -584,7 +829,6 @@ class BoardApp(App):
         self.focused_id: str | None = None  # the worker with the highlight; None: the top line
         self.snapshot: board.Snapshot | None = None
         self.layout_key: tuple | None = None
-        self.blocks: dict[str, WorkerBlock] = {}
         self.widths: dict[str, int] = {}
         self.reading = False
         self.error: str | None = None  # why the last read failed; None after a good one
@@ -601,7 +845,8 @@ class BoardApp(App):
         self.typing: Search | None = None  # the search being typed: its matches are marked as it is typed
         self.marked = False  # whether the last search's matches are marked; Escape on the list hides them
         self.current: tuple[str, int, int] | None = None  # the current match: (worker id, line, number in the line)
-        self.origin: tuple[Widget | None, float] | None = None  # where the highlight was when the typing began
+        self.origin: tuple[Widget | None, float, tuple | None, str | None] | None = None  # where the highlight
+        # was when the typing began: the widget, the list's scroll, the current match, and the worker
         self.history: list[str] = []  # the searches typed, the oldest first
         self.history_at = 0
 
@@ -623,9 +868,12 @@ class BoardApp(App):
         with Vertical(id="chooser"):
             yield Choices(id="choices")
             yield Static("Space or Enter: tick or untick · Escape: close", id="choices-hint")
-        with VerticalScroll(id="list"):
-            yield Static("reading...", id="empty")
+        yield WorkerList("reading...", id="list")
         yield Footer()
+
+    @property
+    def list(self) -> WorkerList:
+        return self.query_one("#list", WorkerList)
 
     def on_mount(self) -> None:
         self._draw_filter()
@@ -698,31 +946,21 @@ class BoardApp(App):
         widths = column_widths(self.groups, self.old_open)
         if key != self.layout_key or widths != self.widths:
             self.layout_key, self.widths = key, widths
-            await self._build()
+            self._build()
         for worker in self._shown():
             self._draw_worker(worker)
 
-    async def _build(self) -> None:
-        """Build the list again: its group titles and a block for each worker shown. The highlight goes back to
-        the worker that had it, unless it is outside the list, such as on the filter line."""
-        container = self.query_one("#list", VerticalScroll)
-        outside = self.focused is not None and container not in self.focused.ancestors_with_self
-        widgets: list[Static] = []
-        self.blocks = {}
-        for group in self.groups:
-            widgets.append(GroupTitle(group.title, len(group.workers), group.old, self.old_open))
-            if group.old and not self.old_open:
-                continue
-            for worker in group.workers:
-                self.blocks[worker.id] = WorkerBlock(worker)
-                widgets.append(self.blocks[worker.id])
-        if not widgets:
+    def _build(self) -> None:
+        """Put the list's groups and workers in place again. The highlight stays on the worker that had it; when
+        that worker is gone from the list, it goes to the top line, unless it is outside the list, such as on the
+        filter line."""
+        shown = self.list
+        note = None
+        if not self.groups:
             hidden = self.snapshot is not None and self.snapshot.groups
-            widgets.append(Static("No workers match the filter. x clears it." if hidden else "No workers.",
-                                  id="empty"))
-        await container.remove_children()
-        await container.mount_all(widgets)
-        if not outside:
+            note = "No workers match the filter. x clears it." if hidden else "No workers."
+        shown.set_rows(self.groups, self.old_open, note)
+        if (self.focused is None or self.focused is shown) and shown.cursor not in shown.by_key:
             self.restore_focus()
 
     def _shown(self) -> list[board.Worker]:
@@ -741,8 +979,7 @@ class BoardApp(App):
             self.query_one("#count", Static).update(f"{shown} of {total} worker{'' if total == 1 else 's'}")
 
     def _draw_worker(self, worker: board.Worker) -> None:
-        block = self.blocks.get(worker.id)
-        if block is None:
+        if worker.id not in self.list.by_key:
             return
         description, doing = self.board.description(worker), self.board.currently(worker)
         moving = "running" in (description.progress, doing.progress)
@@ -752,10 +989,9 @@ class BoardApp(App):
         current = self.current[1:] if found and self.current and self.current[0] == worker.id else None
         shown = (worker, description, doing, age, self.frame % len(SPINNER) if moving else None, self.widths,
                  marked, current)
-        if shown != block.shown and block.draw(
-                worker, worker_block(worker, description, doing, self.widths, self.frame, found=found,
-                                     current=current), found, current):
-            block.shown = shown
+        widths, frame = self.widths, self.frame
+        self.list.draw(worker, shown, lambda: worker_block(worker, description, doing, widths, frame, found=found,
+                                                           current=current), found, current)
 
     def spin(self) -> None:
         """Turn the marks of the texts being written, and draw the texts that have just come."""
@@ -774,12 +1010,17 @@ class BoardApp(App):
         self.query_one("#accounts", Static).toggle_class("shown")
 
     def action_move(self, step: int) -> None:
-        """Move the highlight from the top line, through the filter line, through the workers, in the order the
-        list shows them."""
-        order = [self.query_one("#limits", LimitsLine), self.query_one("#filter-roles", FilterPart),
-                 *self.blocks.values()]
+        """Move the highlight from the top line, through the filter line, to the first worker: the list moves it
+        through the workers itself."""
+        shown = self.list
+        order = [self.query_one("#limits", LimitsLine), self.query_one("#filter-roles", FilterPart)]
+        order += [shown] if shown.ids() else []
         at = 1 if isinstance(self.focused, FilterPart) else order.index(self.focused) if self.focused in order else 0
-        order[max(0, min(len(order) - 1, at + step))].focus()
+        target = order[max(0, min(len(order) - 1, at + step))]
+        if target is shown and self.focused is not shown:
+            shown.select(shown.ids()[0])
+            shown.show(shown.cursor)
+        target.focus(scroll_visible=False)
 
     def action_filter_step(self, step: int) -> None:
         """Move the highlight between the parts of the filter line."""
@@ -842,7 +1083,7 @@ class BoardApp(App):
         """Open the search bar at the top, as Vim's `/`, or `?` to search up the list."""
         if self.typing is not None:
             return
-        self.origin = (self.focused, self.query_one("#list", VerticalScroll).scroll_y, self.current)
+        self.origin = (self.focused, self.list.scroll_y, self.current, self.list.cursor)
         self.typing = Search("", up)
         self.history_at = len(self.history)
         box = self.query_one("#search-input", SearchInput)
@@ -863,7 +1104,7 @@ class BoardApp(App):
         self.current = None
         self._redraw()
         if self.origin:
-            self.query_one("#list", VerticalScroll).scroll_to(y=self.origin[1], animate=False)
+            self.list.scroll_to(y=self.origin[1], animate=False)
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         """Enter: go to the first match from where the highlight was, as Vim does; an empty pattern searches again
@@ -944,8 +1185,10 @@ class BoardApp(App):
         if not back:
             return
         if origin and origin[0] is not None and origin[0].is_attached:
+            if origin[0] is self.list and origin[3] in self.list.by_key:
+                self.list.select(origin[3])
             origin[0].focus(scroll_visible=False)
-            self.query_one("#list", VerticalScroll).scroll_to(y=origin[1], animate=False)
+            self.list.scroll_to(y=origin[1], animate=False)
         else:
             self.restore_focus()
 
@@ -991,10 +1234,9 @@ class BoardApp(App):
     def _origin_place(self) -> int | None:
         """The place in the list of the worker that had the highlight when the search began, or has it now; None
         when the highlight is above the workers."""
-        widget = self.origin[0] if self.origin else self.focused
-        block = next((w for w in widget.ancestors_with_self if isinstance(w, WorkerBlock)), None) if widget else None
+        widget, worker_id = (self.origin[0], self.origin[3]) if self.origin else (self.focused, self.list.cursor)
         ids = [w.id for w in self._searched()]
-        return ids.index(block.worker_id) if block and block.worker_id in ids else None
+        return ids.index(worker_id) if widget is self.list and worker_id in ids else None
 
     def _from_origin(self, found: list[tuple[int, int, int, str]], up: bool) -> tuple[int, bool]:
         """The first match from where the highlight is, down or up the list, and whether it went past an end. Down
@@ -1028,17 +1270,13 @@ class BoardApp(App):
             self.old_open = True
             await self._draw_list()
         self._redraw()
-        block = self.blocks.get(worker_id)
-        if block is None:
+        shown = self.list
+        if worker_id not in shown.by_key:
             return
         if focus:
-            self.focused_id = worker_id
-            block.focus()
-        else:
-            self.query_one("#list", VerticalScroll).scroll_to_widget(block, animate=False)
-        entry = block.entry(line)
-        if entry is not None:
-            entry.scroll_visible(animate=False)
+            shown.select(worker_id)
+            shown.focus(scroll_visible=False)
+        shown.reveal(worker_id, line)
 
     def _redraw(self) -> None:
         for worker in self._shown():
@@ -1048,8 +1286,14 @@ class BoardApp(App):
         """Give the highlight back to the worker that had it, or to the top line."""
         if self.screen is not self.screen_stack[0]:
             return
-        target = self.blocks.get(self.focused_id) if self.focused_id else None
-        (target or self.query_one("#limits", LimitsLine)).focus()
+        shown = self.list
+        if self.focused_id in shown.by_key:
+            if shown.cursor != self.focused_id:
+                shown.select(self.focused_id)
+            shown.focus(scroll_visible=False)
+            shown.show(self.focused_id)
+        else:
+            self.query_one("#limits", LimitsLine).focus()
 
     async def jump(self, link: board.Link) -> None:
         """Go to a worker in the list, from a watch line: unfold the old finished workers if it is one of them,
@@ -1063,15 +1307,13 @@ class BoardApp(App):
         if group.old and not self.old_open:
             self.old_open = True
             await self._draw_list()
-        block = self.blocks.get(link.id)
-        if block is None:
+        shown = self.list
+        if link.id not in shown.by_key:
             return
-        self.focused_id = link.id
-        block.focus(scroll_visible=False)
-        container = self.query_one("#list", VerticalScroll)
-        self.call_after_refresh(lambda: container.scroll_to_center(block, animate=False))
-        block.add_class("flash")
-        self.set_timer(FLASH, lambda: block.remove_class("flash"))
+        shown.select(link.id)
+        shown.focus(scroll_visible=False)
+        shown.show(link.id, center=True)
+        shown.flash(link.id)
 
     def open_worker(self, worker_id: str) -> None:
         from .board_page import WorkerScreen  # it draws with this module's functions

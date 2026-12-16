@@ -16,31 +16,64 @@ def _text(renderable, width: int = 120) -> str:
 
 
 def _blocks(app) -> dict[str, str]:
-    """The text of the three lines of each worker block shown, by worker id."""
-    return {block.worker_id: _text(block.query_one(".lines").content) for block in app.query(board_app.WorkerBlock)}
+    """The text of the three lines of each worker shown, by worker id, as the list draws them."""
+    shown = app.list
+    return {worker_id: "\n".join(text for kind, text in shown.drawn(worker_id) if kind == "lines")
+            for worker_id in shown.ids()}
 
 
 def _drawn(app) -> bool:
-    """Whether the list has its worker blocks, each drawn."""
-    return bool(app.blocks) and all(block.shown is not None for block in app.blocks.values())
+    """Whether the list shows its workers, each drawn."""
+    shown = app.list
+    return bool(shown.ids()) and all(shown.by_key[w].shown is not None and shown.by_key[w].strips
+                                     for w in shown.ids())
 
 
 def _watch_lines(app, worker_id: str) -> list[str]:
-    """A worker block's two watch lines as they show: each label with the entries in sight, and the more line,
-    with single spaces."""
-    found = []
-    for line in app.blocks[worker_id].query(board_app.WatchLine):
-        box = line.query(board_app.WatchScroll)
-        top = round(box.first().scroll_y) if box else 0
-        texts = [" ".join(_text(entry.content).split()) for entry in line.query(board_app.WatchEntry)][top:top + 2]
-        texts = texts or ["—"]
-        texts += [_text(more.content).strip() for more in line.query(board_app.MoreLine)]
-        found.append(f"{line.label} " + " | ".join(texts))
-    return found
+    """A worker's two watch lines as they show: each label with the entries in sight, and the more line, with
+    single spaces."""
+    lines: dict[int, list[str]] = {0: [], 1: []}
+    watching = len(app.list.by_key[worker_id].worker.watching)
+    for kind, text in app.list.drawn(worker_id):
+        if kind == "lines":
+            continue
+        which = (0 if kind[1] < watching else 1) if kind[0] == "entry" else kind[1]
+        words = text.split()
+        if words[:1] == ["watching:"]:
+            words = words[1:]
+        elif words[:2] == ["watched", "by:"]:
+            words = words[2:]
+        lines[which].append(" ".join(words))
+    return [f"{label} " + " | ".join(lines[which]) for which, label in enumerate(("watching:", "watched by:"))]
 
 
 def _groups(app) -> list[str]:
-    return [_text(title.content).strip() for title in app.query(board_app.GroupTitle)]
+    return app.list.titles()
+
+
+def _at(app) -> str | None:
+    """The worker with the highlight in the list, or None when the highlight is elsewhere."""
+    return app.list.cursor if app.focused is app.list else None
+
+
+async def _in_sight(pilot, app, worker_id: str, kind) -> tuple[int, int]:
+    """Scroll a line of a worker into sight; where it is, for the mouse: (x of a watch line's entries, y)."""
+    shown = app.list
+    shown.show(worker_id, shown.by_key[worker_id].kinds.index(kind))
+    await pilot.pause()
+    return shown.place(worker_id, kind)
+
+
+async def _click(pilot, app, worker_id: str, kind) -> None:
+    await pilot.click("#list", offset=await _in_sight(pilot, app, worker_id, kind))
+
+
+async def _click_title(pilot, app, title: str) -> None:
+    shown = app.list
+    row = next(row for row in shown.rows if row.kind == "title" and row.key == title)
+    shown.scroll_to(y=row.start, animate=False, immediate=True)
+    await pilot.pause()
+    await pilot.click("#list", offset=(3, row.start + 1 - round(shown.scroll_offset.y)))
 
 
 async def _until(pilot, check, seconds: float = 5) -> None:
@@ -75,12 +108,12 @@ def test_the_list_shows_groups_workers_and_limits_and_takes_keys(project, monkey
             assert app.query_one("#accounts").has_class("shown")
             assert "main" in _text(app.query_one("#accounts").content)
             await pilot.press("f")
-            await _until(pilot, lambda: made["old"]["id"] in app.blocks)
+            await _until(pilot, lambda: made["old"]["id"] in app.list.ids())
             assert _groups(app)[-1] == f"▾ {board.OLD} · 1   f: fold"
             await pilot.click("#limits")  # the mouse does the same
             assert not app.query_one("#accounts").has_class("shown")
-            await pilot.click(".group.old")
-            await _until(pilot, lambda: made["old"]["id"] not in app.blocks)
+            await _click_title(pilot, app, board.OLD)
+            await _until(pilot, lambda: made["old"]["id"] not in app.list.ids())
             await pilot.press("q")
         assert app.return_code == 0
 
@@ -129,55 +162,50 @@ def test_the_watch_lines_show_two_workers_at_once_and_jump_to_the_one_chosen(pro
                 f"watching: {name['a']} idle | {name['b']} idle | … 1 more ↓", "watched by: —"]
             assert _watch_lines(app, ids["a"]) == [
                 "watching: —", f"watched by: {name['lead']} idle | {name['b']} idle"]
-            box = app.blocks[ids["lead"]].query_one(board_app.WatchScroll)
-            await pilot._post_mouse_events([events.MouseScrollDown], box)  # the wheel: one entry at a time
+            where = await _in_sight(pilot, app, ids["lead"], ("entry", 0))
+            await pilot._post_mouse_events([events.MouseScrollDown], "#list", offset=where)  # one entry at a time
             await _until(pilot, lambda: _watch_lines(app, ids["lead"])[0].endswith(scrolled))
-            await pilot._post_mouse_events([events.MouseScrollUp], box)
+            await pilot._post_mouse_events([events.MouseScrollUp], "#list", offset=where)
             await _until(pilot, lambda: _watch_lines(app, ids["lead"])[0].endswith("… 1 more ↓"))
-            app.blocks[ids["lead"]].focus()
+            app.list.select(ids["lead"])
+            app.list.focus()
             await pilot.press("right")  # into the watch lines
-            assert isinstance(app.focused, board_app.WatchEntry) and app.focused.link.id == ids["a"]
+            assert app.list.entry_link().id == ids["a"]
             await pilot.press("down", "down")  # the third one: the box scrolls
-            assert app.focused.link.id == ids["old"]
+            assert app.list.entry_link().id == ids["old"]
             await _until(pilot, lambda: _watch_lines(app, ids["lead"])[0].endswith(scrolled))
             await pilot.press("left")
-            assert app.focused is app.blocks[ids["lead"]]
+            assert _at(app) == ids["lead"] and app.list.entry is None
             await pilot.press("right", "down", "down", "enter")  # a jump to a folded finished worker unfolds them
-            await _until(pilot, lambda: ids["old"] in app.blocks and app.focused is app.blocks[ids["old"]])
-            assert app.old_open and app.blocks[ids["old"]].has_class("flash")
-            await _until(pilot, lambda: not app.blocks[ids["old"]].has_class("flash"))
-            entry = next(e for e in app.blocks[ids["a"]].query(board_app.WatchEntry) if e.link.id == ids["b"])
-            await pilot.click(entry)  # a click jumps too, and does not open the worker's page
-            await _until(pilot, lambda: app.focused is app.blocks[ids["b"]])
-            assert app.blocks[ids["b"]].has_class("flash") and app.screen is app.screen_stack[0]
+            await _until(pilot, lambda: ids["old"] in app.list.ids() and _at(app) == ids["old"])
+            assert app.old_open and ids["old"] in app.list.flashing and app.list.entry is None
+            await _until(pilot, lambda: ids["old"] not in app.list.flashing)
+            links = app.list._links(ids["a"])
+            await _click(pilot, app, ids["a"], ("entry", links.index(next(l for l in links if l.id == ids["b"]))))
+            await _until(pilot, lambda: _at(app) == ids["b"])  # a click jumps too, and opens no page
+            assert ids["b"] in app.list.flashing and app.screen is app.screen_stack[0]
             await pilot.press("q")
 
     asyncio.run(run())
 
 
-def test_the_watch_lines_show_their_workers_when_the_timer_draws_before_their_entries_come(project, monkeypatch):
-    """While the list is built again, as a new watch came, the drawing timer may come after a worker block has its
-    watch lines and before the watch lines have their entries, as it did with 60 workers: the entries must still
-    show their workers, also those of a worker whose lines do not change after that."""
+def test_the_watch_lines_show_their_workers_after_the_list_is_built_again(project, monkeypatch):
+    """When a new watch came, the list was built again, and with 60 workers the drawing timer came before the
+    watch lines had their entries: they stayed blank. The entries must show their workers after such a change, also
+    those of a worker whose lines do not change after it."""
     cfg, state, _claude = project.load()
     made = {key: workers.create(cfg, state, "r1", key, key.title(), "person") for key in ("lead", "a", "b")}
     ids = {key: row["id"] for key, row in made.items()}
     state.add_watch(ids["lead"], ids["a"])
     monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
     monkeypatch.setattr(board_app, "REFRESH", 0.2)
-    compose = board_app.WatchLine.compose
-
-    def late(self):
-        self.app.spin()  # the timer comes before the entries
-        yield from compose(self)
     name = {key: workers.name(row) for key, row in made.items()}
 
     async def run():
         app = board_app.BoardApp(cfg)
         async with app.run_test(size=(140, 60)) as pilot:
             await _until(pilot, lambda: _drawn(app) and "idle" in _watch_lines(app, ids["lead"])[0])
-            await pilot.pause(0.5)  # the AI texts have failed: nothing that the blocks show changes any more
-            monkeypatch.setattr(board_app.WatchLine, "compose", late)
+            await pilot.pause(0.5)  # the AI texts have failed: nothing that the workers show changes any more
             built = app.layout_key
             state.add_watch(ids["b"], ids["a"])
             await _until(pilot, lambda: app.layout_key != built and _drawn(app))
@@ -211,7 +239,7 @@ def test_the_filter_line_shows_only_the_roles_and_statuses_chosen(project, monke
                 ["r1", "7"], ["r2", "1"]]
             box.highlighted = 1
             await pilot.press("space")  # ticks r2
-            await _until(pilot, lambda: list(app.blocks) == [other["id"]])
+            await _until(pilot, lambda: app.list.ids() == [other["id"]])
             assert _groups(app) == ["▌ running · background · 1"]
             assert line(app) == "show roles: r2 ▾ statuses: all ▾ × clear 1 of 8 workers"
             await pilot.press("escape")
@@ -219,11 +247,11 @@ def test_the_filter_line_shows_only_the_roles_and_statuses_chosen(project, monke
             await pilot.press("s")
             box.highlighted = board_app.STATUSES.index("waiting")
             await pilot.press("enter")  # Enter ticks too: no r2 worker waits
-            await _until(pilot, lambda: not app.blocks)
-            assert "No workers match the filter. x clears it." in _text(app.query_one("#empty").content)
+            await _until(pilot, lambda: not app.list.ids())
+            assert app.list.rows[-1].note == "No workers match the filter. x clears it."
             assert line(app) == "show roles: r2 ▾ statuses: waiting ▾ × clear 0 of 8 workers"
             await pilot.press("x")
-            await _until(pilot, lambda: len(app.blocks) == 7)  # the old finished one stays folded
+            await _until(pilot, lambda: len(app.list.ids()) == 7)  # the old finished one stays folded
             assert line(app) == "show roles: all ▾ statuses: all ▾ 8 of 8 workers"
             assert app.focused.id == "filter-statuses"  # back from its closed list of choices
             app.filter = board_app.Filter(statuses=frozenset({"finished"}))
@@ -255,13 +283,13 @@ def test_the_search_works_as_in_vim(project, monkeypatch):
                         for w in app.query_one("#searchbar").children if w.display).strip()
 
     def at(app) -> str:
-        return app.focused.worker_id if isinstance(app.focused, board_app.WorkerBlock) else type(app.focused).__name__
+        return _at(app) or type(app.focused).__name__
 
     async def run():
         app = board_app.BoardApp(cfg)
         async with app.run_test(size=(140, 60)) as pilot:
             await _until(pilot, lambda: _drawn(app))
-            order = list(app.blocks)
+            order = app.list.ids()
             await pilot.press("slash", *"task")  # the matches are marked as it is typed; the highlight stays
             assert isinstance(app.focused, board_app.SearchInput) and app.current == (order[0], 1, 0)
             await pilot.press("enter")
@@ -389,15 +417,15 @@ def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell
             assert isinstance(app.focused, board_app.LimitsLine)  # the top line has the highlight first
             await pilot.press("enter")
             assert app.query_one("#accounts").has_class("shown")
-            order = list(app.blocks)
+            order = app.list.ids()
             await pilot.press("down")  # the filter line first
             assert isinstance(app.focused, board_app.FilterPart) and app.focused.kind == "roles"
             await pilot.press("right")
             assert app.focused.kind == "statuses"
             await pilot.press("down")
-            assert app.focused is app.blocks[order[0]]
+            assert _at(app) == order[0]
             await pilot.press("down", "down", "up")
-            assert app.focused is app.blocks[order[1]]
+            assert _at(app) == order[1]
             await pilot.press("enter")
             await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen))
             page = app.screen
@@ -422,8 +450,8 @@ def test_the_keyboard_moves_through_the_list_and_opens_a_worker_page_with_a_tell
             assert message["sender"] == "person"
             await pilot.press("escape")
             await _until(pilot, lambda: not isinstance(app.screen, board_page.WorkerScreen))
-            await _until(pilot, lambda: app.focused is app.blocks.get(order[1]))
-            app.blocks[made["later"]["id"]].action_open()  # what a click does
+            await _until(pilot, lambda: _at(app) == order[1])
+            await _click(pilot, app, made["later"]["id"], "lines")  # a click on a worker opens its page
             await _until(pilot, lambda: isinstance(app.screen, board_page.WorkerScreen))
             await pilot.press("escape")
             await pilot.press("q")
