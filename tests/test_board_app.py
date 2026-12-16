@@ -217,6 +217,35 @@ def test_the_watch_lines_show_their_workers_after_the_list_is_built_again(projec
     asyncio.run(run())
 
 
+def test_a_worker_far_from_sight_is_drawn_again_when_it_comes_in_sight(project, monkeypatch):
+    """The marks of a search being typed change every worker: those far from sight are drawn once they come in
+    sight, so that a key does not wait for all of them."""
+    cfg, state, _claude = project.load()
+    made = [workers.create(cfg, state, "r1", f"k{n:02}", f"Task {n}", "person") for n in range(30)]
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+
+    def marked(app, worker_id: str) -> bool:
+        row = app.list.by_key[worker_id]
+        return any(segment.style and segment.style.bgcolor and segment.style.bgcolor.name == "#e3c14d"
+                   for strip in row.strips for segment in strip)
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        async with app.run_test(size=(140, 20)) as pilot:
+            await _until(pilot, lambda: _drawn(app))
+            await pilot.pause(0.5)
+            ids = app.list.ids()
+            far = ids[-1]
+            await pilot.press("slash", *"task")
+            # ids[0] has the current match, in another colour
+            assert marked(app, ids[1]) and app.list.by_key[far].stale and not marked(app, far)
+            app.list.show(far)
+            await _until(pilot, lambda: marked(app, far) and not app.list.by_key[far].stale)
+            await pilot.press("escape", "q")
+
+    asyncio.run(run())
+
+
 def test_the_filter_line_shows_only_the_roles_and_statuses_chosen(project, monkeypatch):
     project.role("r2")
     cfg, state, _claude = project.load()

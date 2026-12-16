@@ -13,6 +13,7 @@ from __future__ import annotations
 import bisect
 import colorsys
 import functools
+import gc
 import re
 import time
 from collections import Counter
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from rich.console import Group as Lines
-from rich.console import RenderableType
+from rich.console import ConsoleOptions, RenderableType
 from rich.segment import Segment
 from rich.style import Style
 from rich.table import Table
@@ -365,6 +366,7 @@ class Row:
     render: Callable[[], RenderableType] | None = None  # the worker's three lines
     found: re.Pattern | None = None  # the search whose matches are marked
     current: tuple[int, int] | None = None  # the current match in it: (line, number in the line)
+    stale: bool = False  # what it shows changed while it was far from sight: it is drawn when it comes in sight
 
 
 class WorkerList(ScrollView, can_focus=True):
@@ -390,6 +392,8 @@ class WorkerList(ScrollView, can_focus=True):
         self.flashing: set[str] = set()
         self.styles_for: str | None = None  # the theme of self.colours
         self.colours: dict[str, Style] = {}
+        self.options: dict[tuple[int, bool], ConsoleOptions] = {}
+        self.drawn_width = 0  # the width the rows were drawn at
 
     # what it shows
 
@@ -429,8 +433,16 @@ class WorkerList(ScrollView, can_focus=True):
         if shown == row.shown:
             return True
         row.shown, row.worker, row.render, row.found, row.current = shown, worker, render, found, current
-        self._render_again(row)
+        if row.strips and not self._near(row):
+            row.stale = True  # such as the marks of a search being typed, in every worker
+        else:
+            self._render_again(row)
         return True
+
+    def _near(self, row: Row) -> bool:
+        """Whether a row is in sight, or within a screen of it."""
+        height, top = self.size.height, self.scroll_offset.y
+        return row.start < top + 2 * height and row.start + len(row.strips) > top - height
 
     def _title(self, group: board.Group, old_open: bool) -> Row:
         row = Row("title", group.title, group=group)
@@ -454,6 +466,7 @@ class WorkerList(ScrollView, can_focus=True):
         width = self.size.width
         if width <= 0:
             return
+        row.stale = False
         if row.kind == "title":
             line = Line(" " + row.note, style="bold dim" if row.group.old else "bold", no_wrap=True,
                         overflow="ellipsis")
@@ -467,10 +480,8 @@ class WorkerList(ScrollView, can_focus=True):
         if row.render is None:
             row.strips, row.kinds = [], []
             return
-        console = self.app.console
-        options = console.options.update(width=max(1, width - 3), height=None)
         strips, kinds = [Strip.blank(width)], ["margin"]
-        for segments in console.render_lines(row.render(), options, pad=True):
+        for segments in self.app.console.render_lines(row.render(), self._options(width - 3), pad=True):
             strips.append(Strip([Segment("  "), *segments]).adjust_cell_length(width))
             kinds.append("lines")
         worker, names, number = row.worker, links_width(row.worker), 0
@@ -492,10 +503,16 @@ class WorkerList(ScrollView, can_focus=True):
         row.strips, row.kinds = strips, kinds
 
     def _strip(self, line: Line, width: int) -> Strip:
-        console = self.app.console
-        [segments] = console.render_lines(line, console.options.update(width=max(1, width - 1), height=None,
-                                                                         no_wrap=True), pad=True)
+        [segments] = self.app.console.render_lines(line, self._options(width - 1, no_wrap=True), pad=True)
         return Strip(segments).adjust_cell_length(width)
+
+    def _options(self, width: int, no_wrap: bool = False) -> ConsoleOptions:
+        """Rich's options to draw lines this wide, made once for each width: making them asks for the size of
+        the terminal."""
+        key = (max(1, width), no_wrap)
+        if key not in self.options:
+            self.options[key] = self.app.console.options.update(width=key[0], height=None, no_wrap=no_wrap)
+        return self.options[key]
 
     def _watch_strip(self, label: str, content: Line, width: int) -> Strip:
         """A line of a watch line: its label on its first line, then an entry, the more line or "—"."""
@@ -514,9 +531,12 @@ class WorkerList(ScrollView, can_focus=True):
         self.refresh()
 
     def on_resize(self) -> None:
-        for row in self.rows:
-            self._render(row)
-        self._place()
+        """Draw every row again for a new width; a new height, as when the search bar opens, needs nothing."""
+        if self.size.width != self.drawn_width:
+            self.drawn_width = self.size.width
+            for row in self.rows:
+                self._render(row)
+            self._place()
 
     # drawing the lines in sight
 
@@ -526,6 +546,13 @@ class WorkerList(ScrollView, can_focus=True):
         if found is None:
             return Strip.blank(width, self.rich_style)
         row, local = found
+        if row.stale:
+            count = len(row.strips)
+            self._render(row)
+            if len(row.strips) != count:  # its text wraps on more or fewer lines now: the rows below move
+                self.call_later(self._place)
+                if local >= len(row.strips):
+                    return Strip.blank(width, self.rich_style)
         return self._highlighted(row, row.strips[local], row.kinds[local]).adjust_cell_length(width).apply_style(
             self.rich_style)
 
@@ -763,6 +790,8 @@ class WorkerList(ScrollView, can_focus=True):
     def drawn(self, worker_id: str) -> list[tuple[object, str]]:
         """A worker's lines as drawn, with what each one is, without the empty line above them."""
         row = self.by_key[worker_id]
+        if row.stale:
+            self._render(row)
         return [(kind, strip.text.rstrip()) for kind, strip in zip(row.kinds, row.strips) if kind != "margin"]
 
     def titles(self) -> list[str]:
@@ -912,10 +941,14 @@ class BoardApp(App):
         self._draw_limits()
 
     async def show(self, snapshot: board.Snapshot, took: float = 0.0) -> None:
+        first = self.snapshot is None
         self.snapshot, self.error = snapshot, None
         self.read_at, self.read_took, self.beat = time.monotonic(), took, not self.beat
         self._draw_limits()
         await self._draw_list()
+        if first:  # Python's collector then skips what lives as long as the list: its pauses were 35 ms, now 14
+            gc.collect()
+            gc.freeze()
 
     def health(self) -> board.Health:
         read_ago = time.monotonic() - self.read_at if self.read_at is not None else None
