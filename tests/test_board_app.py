@@ -155,6 +155,40 @@ def test_the_watch_lines_show_two_workers_at_once_and_jump_to_the_one_chosen(pro
     asyncio.run(run())
 
 
+def test_the_watch_lines_show_their_workers_when_the_timer_draws_before_their_entries_come(project, monkeypatch):
+    """While the list is built again, as a new watch came, the drawing timer may come after a worker block has its
+    watch lines and before the watch lines have their entries, as it did with 60 workers: the entries must still
+    show their workers, also those of a worker whose lines do not change after that."""
+    cfg, state, _claude = project.load()
+    made = {key: workers.create(cfg, state, "r1", key, key.title(), "person") for key in ("lead", "a", "b")}
+    ids = {key: row["id"] for key, row in made.items()}
+    state.add_watch(ids["lead"], ids["a"])
+    monkeypatch.setattr(summaries, "write", lambda *a, **k: (None, "no AI in this test", summaries.RETRY))
+    monkeypatch.setattr(board_app, "REFRESH", 0.2)
+    compose = board_app.WatchLine.compose
+
+    def late(self):
+        self.app.spin()  # the timer comes before the entries
+        yield from compose(self)
+    name = {key: workers.name(row) for key, row in made.items()}
+
+    async def run():
+        app = board_app.BoardApp(cfg)
+        async with app.run_test(size=(140, 60)) as pilot:
+            await _until(pilot, lambda: _drawn(app) and "idle" in _watch_lines(app, ids["lead"])[0])
+            await pilot.pause(0.5)  # the AI texts have failed: nothing that the blocks show changes any more
+            monkeypatch.setattr(board_app.WatchLine, "compose", late)
+            built = app.layout_key
+            state.add_watch(ids["b"], ids["a"])
+            await _until(pilot, lambda: app.layout_key != built and _drawn(app))
+            await pilot.pause(0.5)
+            assert _watch_lines(app, ids["lead"]) == [f"watching: {name['a']} idle", "watched by: —"]
+            assert _watch_lines(app, ids["a"]) == ["watching: —", f"watched by: {name['lead']} idle | {name['b']} idle"]
+            await pilot.press("q")
+
+    asyncio.run(run())
+
+
 def test_the_filter_line_shows_only_the_roles_and_statuses_chosen(project, monkeypatch):
     project.role("r2")
     cfg, state, _claude = project.load()

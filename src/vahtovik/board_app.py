@@ -357,8 +357,8 @@ class WatchEntry(Static):
                 Binding("down", "step(1)", show=False), Binding("left", "leave", "back", show=False),
                 Binding("escape", "leave", "back")]
 
-    def __init__(self, link: board.Link):
-        super().__init__("", classes="entry")
+    def __init__(self, link: board.Link, width: int):
+        super().__init__(link_line(link, width), classes="entry")  # its worker from the start, before a draw
         self.link = link
 
     def block(self) -> WorkerBlock:
@@ -420,9 +420,9 @@ class MoreLine(Static):
 class WatchLine(Horizontal):
     """One of a worker's two watch lines: its label, the other workers, and how many of them are out of sight."""
 
-    def __init__(self, label: str, links: tuple[board.Link, ...]):
+    def __init__(self, label: str, links: tuple[board.Link, ...], width: int):
         super().__init__(classes="watchline")
-        self.label, self.links = label, links
+        self.label, self.links, self.width = label, links, width
 
     def compose(self) -> ComposeResult:
         yield Static(Line(self.label, style="dim"), classes="label")
@@ -434,21 +434,25 @@ class WatchLine(Horizontal):
             box.styles.height = min(len(self.links), WATCH_SHOWN)
             with box:
                 for link in self.links:
-                    yield WatchEntry(link)
+                    yield WatchEntry(link, self.width)
             if len(self.links) > WATCH_SHOWN:
                 yield MoreLine(more_text(len(self.links), 0), classes="more")
 
     def draw(self, links: tuple[board.Link, ...], width: int, found: re.Pattern | None = None,
-             current: int | None = None, current_number: int = 0) -> None:
+             current: int | None = None, current_number: int = 0) -> bool:
         """Draw the entries again, as their workers' statuses change: the same workers, as the list is built again
         when the watches change. With a search, its matches are marked; `current`: the entry with the current
-        match, and `current_number` its number in the entry."""
+        match, and `current_number` its number in the entry. False while its entries are not all there yet."""
         self.links = links
-        for number, (entry, link) in enumerate(zip(self.query(WatchEntry), links)):
+        entries = list(self.query(WatchEntry))
+        if len(entries) != len(links):
+            return False
+        for number, (entry, link) in enumerate(zip(entries, links)):
             entry.link = link
             line = link_line(link, width)
             mark_matches(line, found, current_number if number == current else None)
             entry.update(line)
+        return True
 
     def draw_more(self, top: int) -> None:
         for more in self.query(MoreLine):
@@ -468,14 +472,16 @@ class WorkerBlock(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static("", classes="lines")
-        yield WatchLine("watching:", self.worker.watching)
-        yield WatchLine("watched by:", self.worker.watched_by)
+        width = links_width(self.worker)
+        yield WatchLine("watching:", self.worker.watching, width)
+        yield WatchLine("watched by:", self.worker.watched_by, width)
 
     def draw(self, worker: board.Worker, lines: RenderableType, found: re.Pattern | None = None,
              current: tuple[int, int] | None = None) -> bool:
         """Draw the block, with the matches of a search marked in its watch lines; `current`: the current match,
         as (line, number in the line), the watch lines' entries counting after the three lines. False while its
-        parts are not there yet, as the timer may come between its mounting and its composing."""
+        parts are not all there yet, so that the next tick draws it again: the timer may come while the list is
+        built, after the block has its watch lines and before they have their entries."""
         parts, watch_lines = self.query(".lines"), self.query(WatchLine)
         if not parts or len(watch_lines) != 2:
             return False
@@ -483,9 +489,9 @@ class WorkerBlock(Vertical):
         parts.first(Static).update(lines)
         width = links_width(worker)
         line, number = current or (-1, 0)
-        watch_lines[0].draw(worker.watching, width, found, line - 3, number)
-        watch_lines[1].draw(worker.watched_by, width, found, line - 3 - len(worker.watching), number)
-        return True
+        drawn = [watch_lines[0].draw(worker.watching, width, found, line - 3, number),
+                 watch_lines[1].draw(worker.watched_by, width, found, line - 3 - len(worker.watching), number)]
+        return all(drawn)
 
     def entry(self, line: int) -> WatchEntry | None:
         """The watch lines' entry that a search's line number names: the entries count after the three lines."""
