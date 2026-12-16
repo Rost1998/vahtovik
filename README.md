@@ -609,3 +609,11 @@ uv run pytest
 ```
 
 Tests use a fake `claude` command (`tests/fake_claude.py`), so they make no AI calls.
+
+The tests in `tests/real/` run real Claude Code sessions on a Claude account, and use its plan. They run only with `--real`:
+
+```bash
+uv run pytest tests/real --real -s
+```
+
+They build a busy installation in `data/real/<time>/`, as production runs one. It has about 20 workers with real sessions in three roles, all on Haiku with low effort, and 40 more without a session. It has watches between them, its own tmux server started by `systemd-run`, and `vahtovik run` started every 20 seconds. On it they test the terminal list: every watch entry shows its worker, keys and the highlight are answered within 50 ms (95 of 100) and 100 ms (all), and a worker page shows at once and its data within 3 seconds. `-s` prints what they measured, and where the interface's thread was each time it was blocked over 40 ms. The installation takes its accounts from `$VAHTOVIK_REAL_ACCOUNTS` (by default `data/e2e`), by links: add one there with `VAHTOVIK_HOME=data/e2e uv run vahtovik account add <name>`. When the tests pass, the installation and its conversations are deleted; when one fails, the installation is kept, and its path is printed.

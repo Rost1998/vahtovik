@@ -36,6 +36,24 @@ SESSION_VARS = ("VAHTOVIK_WORKER", "VAHTOVIK_WORKER_NAME", "VAHTOVIK_ROLE", "VAH
                 "ANTHROPIC_API_KEY")
 
 
+REAL = Path(__file__).with_name("real")
+
+
+def pytest_addoption(parser):
+    parser.addoption("--real", action="store_true",
+                     help="also run tests/real: real Claude Code sessions on a Claude account, which use its plan")
+
+
+def pytest_collection_modifyitems(config, items):
+    """The tests in tests/real need a Claude account and use its plan: they run only with --real."""
+    if config.getoption("--real"):
+        return
+    skip = pytest.mark.skip(reason="needs --real: real Claude Code sessions on a Claude account")
+    for item in items:
+        if REAL in Path(item.fspath).parents:
+            item.add_marker(skip)
+
+
 def _script(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
