@@ -294,7 +294,7 @@ def test_the_watchdogs_limit_answer_moves_the_worker(project, monkeypatch, caplo
     until(lambda: len(project.calls()) == 3)  # the turn, the watchdog's check, and the session on `work`
     moved = project.calls()[2]
     assert moved["env"]["VAHTOVIK_ACCOUNT"] == "work" and moved["env"]["VAHTOVIK_TURN"] == turn_id
-    assert state.worker(row["id"])["status"] != "maintenance"
+    assert state.worker(row["id"])["status"] != "failed"
     until(lambda: state.turn(turn_id)["finished_at"])
 
 

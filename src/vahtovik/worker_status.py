@@ -6,8 +6,10 @@
     scheduled    the agent is done for now: it gets a turn at a set time, even without new artifacts
     blocked      the agent needs a person's answer or action; the questions are in context.md, Open questions
     background   the agent waits for its own background work, which wakes it when it ends
-    maintenance  the session is stuck and needs a person
-    failed       the session stopped without a status
+    failed       a person must fix something: vahtovik leaves the worker alone until a person's message comes
+
+A turn that breaks (the session ends or stops without a status, or cannot start) is tried again: the worker is
+`retrying`, a variant of `scheduled`, until no try is left (stages/worker_turn.fail).
 """
 
 from __future__ import annotations
@@ -171,7 +173,7 @@ def _declare_background(state: State, row, reason: str | None, check_after: time
 def notify_watchers(state: State, row, status: str, summary: str | None = None, questions: list[str] = (),
                     reason: str | None = None) -> None:
     """Tell the workers that watch this one (`vahtovik worker watch`) that it stopped working: it ended a turn as
-    finished, scheduled or blocked, it needs a person (maintenance), or it failed for good. The message goes into
+    finished, scheduled or blocked, or it failed and needs a person. The message goes into
     each watcher's inbox, so each watcher gets a turn for it."""
     watchers = state.watchers(row["id"])
     if not watchers:
@@ -207,7 +209,8 @@ def on_stop_failure(state: State, row, hook_data: dict | None = None) -> None:
     log.warning("%s: Claude Code ended the agent's turn: a request failed (%s)", workers.label(row), error)
 
 
-def on_stop(state: State, worker_id: str, hook_data: dict | None = None, turn_id: str | None = None) -> dict | None:
+def on_stop(cfg: Config, state: State, worker_id: str, hook_data: dict | None = None,
+            turn_id: str | None = None) -> dict | None:
     """The agent wants to stop. Returns the hook answer that blocks it, or None to let it stop.
 
     Claude Code says in `hook_data` what background work it still runs for the agent. A `finished`, `scheduled` or
@@ -222,8 +225,8 @@ def on_stop(state: State, worker_id: str, hook_data: dict | None = None, turn_id
         if state.add_stop_block(worker_id) <= MAX_STOP_BLOCKS:
             return {"decision": "block", "reason": f"Before you stop, report your status: {COMMAND}."}
         reason = f"the agent stopped {MAX_STOP_BLOCKS + 1} times without running `vahtovik turn`"
-        state.set_status(worker_id, "failed", reason)
-        log.error("%s: Failed: %s", name, reason)
+        log.error("%s: Stopped without a status: %s", name, reason)
+        fail_turn(cfg, state, row, state.turn(turn_id) if turn_id else None, reason)
     elif status in DONE and work:
         reason = "Claude Code still runs background work for the agent: " + "; ".join(work)
         turn = state.turn(turn_id) if turn_id else None
@@ -237,8 +240,21 @@ def on_stop(state: State, worker_id: str, hook_data: dict | None = None, turn_id
             return {"decision": "block", "reason": "You reported `background`, but Claude Code runs no background "
                     f"work for you, so nothing will wake you. Finish the work now, then report: {COMMAND}."}
         reason = "the agent reported `background`, but no background work runs that would wake it"
-        state.set_status(worker_id, "maintenance", reason)
-        log.warning("%s: Needs a person: %s", name, reason)
-        notify_watchers(state, state.worker(worker_id), "maintenance", reason=reason)
+        state.set_status(worker_id, "failed", reason)
+        log.warning("%s: Failed, a person must act: %s", name, reason)
+        notify_watchers(state, state.worker(worker_id), "failed", reason=reason)
     state.agent_stopped(worker_id)
     return None
+
+
+def fail_turn(cfg: Config, state: State, row, turn, reason: str, retry: bool = True) -> None:
+    """The worker's session cannot go on. Its open turn (`turn`) fails, and is tried again while a try is left
+    (stages/worker_turn.fail); without an open turn there is nothing to try again, so the worker is `failed`."""
+    from .stages import worker_turn  # it imports this module
+
+    if turn is not None and turn["finished_at"] is None and turn["worker"] == row["id"]:
+        seconds = (datetime.now(timezone.utc) - datetime.fromisoformat(turn["started_at"])).total_seconds()
+        worker_turn.fail(cfg, state, turn, reason, seconds, retry)
+        return
+    state.set_status(row["id"], "failed", reason)
+    notify_watchers(state, state.worker(row["id"]), "failed", reason=reason)

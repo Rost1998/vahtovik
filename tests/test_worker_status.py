@@ -72,9 +72,9 @@ def test_prompt_hook_marks_the_worker_running_and_keeps_the_session_id(project):
     worker_status.on_prompt(state, row["id"], "session-1")
     row = state.worker(row["id"])
     assert (row["status"], row["idle"], row["session_id"]) == ("running", 0, "session-1")
-    assert worker_status.on_stop(state, row["id"])["decision"] == "block"
+    assert worker_status.on_stop(cfg, state, row["id"])["decision"] == "block"
     worker_status.declare(cfg, state, row, "finished")
-    assert worker_status.on_stop(state, row["id"]) is None
+    assert worker_status.on_stop(cfg, state, row["id"]) is None
     assert state.worker(row["id"])["idle"] == 1
 
 
@@ -189,15 +189,19 @@ def test_a_database_of_vahtovik_1_is_refused(tmp_path):
 def test_an_older_database_gets_its_rows_updated_once(tmp_path):
     path = tmp_path / "v.db"
     state = State(path)
-    state.add_worker("a1b2c3", "r1", "g", "G", [], "person", None)
-    state.add_worker("d4e5f6", "r1", "h", "H", [], "person", None)
+    for worker_id, key in (("a1b2c3", "g"), ("d4e5f6", "h"), ("aaaaaa", "i"), ("bbbbbb", "j"), ("cccccc", "k")):
+        state.add_worker(worker_id, "r1", key, key.upper(), [], "person", None)
     state.execute("UPDATE workers SET status = 'idle', variant = NULL")  # as vahtovik kept it before the variants
-    state.execute("UPDATE workers SET status = 'waiting' WHERE id = 'd4e5f6'")
+    for worker_id, status in (("d4e5f6", "waiting"), ("aaaaaa", "maintenance"), ("bbbbbb", "failed"),
+                              ("cccccc", "failed")):
+        state.execute("UPDATE workers SET status = ? WHERE id = ?", status, worker_id)
+    state.add_artifact("bbbbbb", "a1", "p1", "src", "A1", "", "poller:p1", "new", "a1.json")  # a try is left
     state.set_meta("schema", "2")
     state.close()
     updated = State(path)
-    assert [(updated.worker(i)["status"], updated.worker(i)["variant"]) for i in ("a1b2c3", "d4e5f6")] == [
-        ("finished", "idle"), ("blocked", None)]
+    assert [(updated.worker(i)["status"], updated.worker(i)["variant"])
+            for i in ("a1b2c3", "d4e5f6", "aaaaaa", "bbbbbb", "cccccc")] == [
+        ("finished", "idle"), ("blocked", None), ("failed", None), ("scheduled", "retrying"), ("failed", None)]
     again = State(path)
     assert again.get_meta("schema") == SCHEMA_VERSION
     again.execute("UPDATE workers SET status = 'idle', variant = NULL")

@@ -45,7 +45,7 @@ uv run vahtovik worker watch <b> [<c> ...] --watcher <a>
 uv run vahtovik worker unwatch <b> [<c> ...] --watcher <a>
 ```
 
-- A watches B: vahtovik puts a notice into A's inbox each time B stops working: B ends a turn as `finished`, `scheduled` or `blocked`, needs a person (`maintenance`), or fails for good. Each notice gives A a turn, which costs money: say so before you set a watch.
+- A watches B: vahtovik puts a notice into A's inbox each time B stops working: B ends a turn as `finished`, `scheduled` or `blocked`, or fails and needs a person (`failed`). Each notice gives A a turn, which costs money: say so before you set a watch.
 - Any worker can watch any other one, and several can watch the same one. Workers set their own watches too. `uv run vahtovik worker show <worker>` shows whom it watches and who watches it.
 - The command refuses a watch that would close a loop, such as A watches B while B watches A, and names the chain it found.
 - A watch lasts until `unwatch`, or until one of the two workers is archived.

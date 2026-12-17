@@ -91,7 +91,7 @@ def _waits(state: State, row) -> bool:
     turn = state.latest_turn(row["id"])
     taken = set(json.loads(turn["artifact_ids"] or "[]")) if turn and not turn["finished_at"] else set()
     return any(r["id"] not in taken for r in state.pending_artifacts(row["id"], MAX_ATTEMPTS)) or (
-        bool(row["scheduled_at"]) and row["scheduled_at"] <= utc_iso() and row["status"] in ("scheduled", "failed"))
+        bool(row["scheduled_at"]) and row["scheduled_at"] <= utc_iso() and row["status"] == "scheduled")
 
 
 def can_start(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = None) -> bool:
@@ -172,9 +172,11 @@ def retries_left(state: State, row) -> bool:
                 or (row["scheduled_at"] and row["scheduled_attempts"] < MAX_ATTEMPTS))
 
 
-def fail(cfg: Config, state: State, turn, error: str | None, seconds: float) -> None:
-    """Close an unfinished turn as failed. Its artifacts, messages and scheduled turn are tried again, up to
-    MAX_ATTEMPTS turns. When nothing is left to try, the workers that watch this one hear of it."""
+def fail(cfg: Config, state: State, turn, error: str | None, seconds: float, retry: bool = True) -> None:
+    """Close an unfinished turn as failed, and decide what becomes of the worker. Its artifacts, messages and
+    scheduled turn are tried again, up to MAX_ATTEMPTS turns: while a try is left, the worker is `retrying`, a
+    variant of `scheduled`, and the next run gives it another turn. When nothing is left to try, or without
+    `retry`, it is `failed`: a person must act (worker_status.py), and the workers that watch it hear of it."""
     if turn["finished_at"]:
         return
     row = state.worker(turn["worker"])
@@ -193,9 +195,14 @@ def fail(cfg: Config, state: State, turn, error: str | None, seconds: float) -> 
     state.messages_failed(message_ids, MAX_ATTEMPTS)
     state.restore_schedule(turn)
     state.finish_turn(turn["id"], False, None, error)
-    state.set_status(row["id"], "failed", error)
+    retrying = retry and retries_left(state, state.worker(row["id"]))
+    if retrying:
+        next_try = f"try {attempt + 1} of {MAX_ATTEMPTS}" if attempt < MAX_ATTEMPTS else \
+            "the failed work is given up, other work waits"
+        state.set_status(row["id"], "scheduled", f"{next_try}: {error}", variant="retrying")
+    else:
+        state.set_status(row["id"], "failed", error)
     log.error("%s: Failed turn after %s (attempt %d of %d%s): %s", workers.label(row), duration(seconds), attempt,
-              MAX_ATTEMPTS, ", giving up" if attempt >= MAX_ATTEMPTS else "", error)
-    row = state.worker(row["id"])
-    if not retries_left(state, row):
-        worker_status.notify_watchers(state, row, "failed", reason=error)
+              MAX_ATTEMPTS, "" if retrying else ", a person must act now", error)
+    if not retrying:
+        worker_status.notify_watchers(state, state.worker(row["id"]), "failed", reason=error)

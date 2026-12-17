@@ -73,7 +73,7 @@ class TmuxSettings:
 @dataclass
 class WatchdogSettings:
     every: timedelta = timedelta(minutes=5)  # a run starts with the watchdog once this long has passed; 0: every run
-    notify_every: timedelta = timedelta(hours=6)  # repeat a notice about maintenance or failed; 0 never repeats
+    notify_every: timedelta = timedelta(hours=6)  # repeat a notice about a failed worker; 0 never repeats
     # a blocked worker reports its questions itself, so its notice is a reminder:
     notify_blocked_after: timedelta = timedelta(hours=24)  # the first comes this long after it asked; 0: at once
     notify_blocked_every: timedelta = timedelta(hours=24)  # and repeats this often; 0 never repeats

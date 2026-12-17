@@ -67,7 +67,7 @@ def typed_text(cfg: Config, state: State, row, window: Window) -> tuple[list, st
     Messages that cannot be typed wait for a later run, or for the worker's next turn."""
     messages = state.pending_messages(row["id"], MAX_ATTEMPTS)
     row = state.worker(row["id"])
-    if not messages or window.clients or not row["idle"] or row["status"] == "maintenance":
+    if not messages or window.clients or not row["idle"] or row["status"] == "failed":
         return None
     if windows.age(state, row["id"]) < STARTING or workers.has_changes(cfg, state, row):
         return None

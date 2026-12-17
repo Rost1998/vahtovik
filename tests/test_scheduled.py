@@ -140,7 +140,8 @@ def test_a_failed_scheduled_turn_is_tried_again(project):
         project.queue({"actions": [work_log()]})  # never runs `vahtovik turn`
         cfg, state = _turns(project, f"run{attempt}")
         current = state.worker(row["id"])
-        assert current["status"] == "failed" and current["scheduled_attempts"] == attempt and current["scheduled_at"]
+        assert (current["status"], current["variant"]) == (("scheduled", "retrying") if attempt < 3 else ("failed", None))
+        assert current["scheduled_attempts"] == attempt and current["scheduled_at"]
     assert state.pending_workers(3) == []
     _turns(project, "run4")
     assert len(project.calls()) == 3

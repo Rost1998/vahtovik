@@ -98,7 +98,7 @@ def test_failures_are_logged_with_the_attempt(project):
                   {"mode": "interactive", "actions": [work_log()]})
     cli.main(["run", "--force"])
     cfg, state, _ = project.load()
-    until(lambda: state.active_worker("r1", "g")["status"] == "failed")
+    until(lambda: state.active_worker("r1", "g")["variant"] == "retrying")
     watchdog.tick(cfg, state, Tmux(cfg))  # the next run's start ends the turn
     messages = [m for _, m in _entries(project)]
     name = f"r1/{state.active_worker('r1', 'g')['id']}-g"

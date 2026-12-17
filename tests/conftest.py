@@ -295,7 +295,7 @@ def _settled(state, tmux, turn_id: str) -> bool:
     row = state.worker(turn["worker"])
     if turn["finished_at"] and (row["idle"] or not turn["ok"]):
         return True
-    if row["status"] in ("failed", "maintenance") or (row["status"] == "background" and row["idle"]):
+    if row["status"] == "failed" or (row["status"] == "background" and row["idle"]):
         return True
     return tmux.window(turn["worker"]) is None
 

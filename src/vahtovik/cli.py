@@ -377,7 +377,7 @@ def cmd_hook(args) -> int:
     elif args.event == "stop-failure":
         worker_status.on_stop_failure(state, row, data)
     else:
-        answer = worker_status.on_stop(state, row["id"], data, os.environ.get("VAHTOVIK_TURN"))
+        answer = worker_status.on_stop(cfg, state, row["id"], data, os.environ.get("VAHTOVIK_TURN"))
         if answer:
             print(json.dumps(answer))
     return 0

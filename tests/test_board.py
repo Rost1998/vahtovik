@@ -39,7 +39,9 @@ def test_the_groups_their_order_and_what_each_worker_does(project):
     state.set_status(made["fresh"]["id"], "finished")  # now: the most recently changed of its group
     state.set_summary(made["fresh"]["id"], "Released 0.14.0.")
     broken = workers.create(cfg, state, "r1", "broken", "Broken one", "person")
-    state.set_status(broken["id"], "maintenance", "a screen that is not on the known list: a login screen")
+    state.set_status(broken["id"], "failed", "a screen that is not on the known list: a login screen")
+    retry = workers.create(cfg, state, "r1", "retry", "Retry one", "person")
+    state.set_status(retry["id"], "scheduled", "try 2 of 3: claude exited with code 1", variant="retrying")
     for minutes, row in enumerate([broken, made["bg"], made["busy"], made["fresh"], made["asks"], made["lazy"]]):
         state.execute("UPDATE workers SET updated_at = ? WHERE id = ?",  # the most recently changed first
                       utc_iso(datetime.now(timezone.utc) - timedelta(minutes=minutes)), row["id"])
@@ -47,7 +49,7 @@ def test_the_groups_their_order_and_what_each_worker_does(project):
     assert [(g.title, [w.name.split("-", 1)[1] for w in g.workers], g.old) for g in snapshot.groups] == [
         ("needs a person", ["broken", "asks"], False),
         ("running · background", ["bg", "busy", "lazy"], False),
-        ("scheduled", ["later"], False),
+        ("scheduled", ["retry", "later"], False),
         ("finished", ["fresh"], False),
         (board.OLD, ["old"], True),
     ]
@@ -55,6 +57,7 @@ def test_the_groups_their_order_and_what_each_worker_does(project):
     assert found["broken"].doing == "a screen that is not on the known list: a login screen"
     assert found["asks"].doing == "waiting for a person's answer: Which chat? · When?"
     assert found["later"].doing == "check the release" and found["later"].when == "in 1h"
+    assert found["retry"].doing == "try 2 of 3: claude exited with code 1" and found["retry"].when == "retrying"
     assert found["fresh"].doing == "Released 0.14.0."
     assert found["lazy"].doing == "(no turn has ended yet)" and found["lazy"].when == "idle"
     assert found["busy"].live and found["busy"].doing == "starting" and found["busy"].conversation is None

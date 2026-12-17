@@ -29,7 +29,7 @@ GRACE = timedelta(seconds=10)  # a window of `vahtovik open` is left alone this 
 CLOSABLE = ("finished", "scheduled", "blocked")  # statuses of an agent that is done, once it is idle
 WORKING = ("running", "background")  # statuses the AI checks every time, changed or not
 EPOCH = datetime.min.replace(tzinfo=timezone.utc)
-DONE_WHAT = {"press": "Pressed keys", "nudge": "Nudged", "resume": "Resumed", "retry": "Retrying", "failed": "Failed"}
+DONE_WHAT = {"press": "Pressed keys", "nudge": "Nudged", "resume": "Resumed", "retry": "Retrying"}
 
 
 def tick(cfg: Config, state: State, tmux: Tmux, claude: Claude | None = None, run_id: str | None = None) -> None:
@@ -41,20 +41,24 @@ def tick(cfg: Config, state: State, tmux: Tmux, claude: Claude | None = None, ru
 
 
 def tidy(cfg: Config, state: State, tmux: Tmux) -> None:
-    """Close the windows of failed workers that nobody looks at; fail the turns whose window is gone."""
+    """Close the windows of `retrying` workers that nobody looks at, so that their next turn starts afresh; fail
+    the turns whose window is gone. A `failed` worker's window stays, for the person, and a turn of it whose
+    window is gone stays failed: vahtovik tries it again only after a person's message."""
     open_ids = set()
     for window in tmux.windows():
         open_ids.add(window.worker)
         row = state.worker(window.worker)
-        if row is None or window.clients or row["status"] != "failed" or _just_opened(state, window.worker):
+        if row is None or window.clients or row["variant"] != "retrying" or _just_opened(state, window.worker):
             continue
-        _close(cfg, state, tmux, window, "status failed")
+        _close(cfg, state, tmux, window, "status retrying")
         open_ids.discard(window.worker)
     for turn in state.unfinished_turns():
         if turn["worker"] not in open_ids:
             started = datetime.fromisoformat(turn["started_at"])
+            row = state.worker(turn["worker"])
             worker_turn.fail(cfg, state, turn, windows.exit_error(state, turn["worker"]),
-                             (datetime.now(timezone.utc) - started).total_seconds())
+                             (datetime.now(timezone.utc) - started).total_seconds(),
+                             retry=row is None or row["status"] != "failed")
 
 
 def _close(cfg: Config, state: State, tmux: Tmux, window: Window, why: str) -> None:
@@ -109,7 +113,7 @@ def sessions_to_check(cfg: Config, state: State, tmux: Tmux, claude: Claude) -> 
     """The sessions the AI should check: every working one (`running` or `background`, with a window or
     without one, which means it was interrupted), and every other one that changed since the last check:
     with an open window, or `finished`, `scheduled` or `blocked` with a window that ended before a check. Not the
-    ones a person looks at, nor the ones that wait for a person (`maintenance`) or are failed."""
+    ones a person looks at, nor the `failed` ones, which wait for a person."""
     open_windows = {w.worker: w for w in tmux.windows()}
     found = []
     for row in state.workers():
@@ -118,7 +122,7 @@ def sessions_to_check(cfg: Config, state: State, tmux: Tmux, claude: Claude) -> 
         status, window = row["status"], open_windows.get(row["id"])
         if window and (window.clients or _just_opened(state, row["id"])):
             continue
-        if status in ("maintenance", "failed") or (window is None and row["variant"] == "idle"):
+        if status == "failed" or (window is None and row["variant"] == "idle"):
             continue  # it waits for a person, or it has had no turn yet
         if window and (state.window_record(row["id"]) or {"failure": None})["failure"] == account_moves.STOPPED:
             continue  # it stopped at a usage limit and waits for a Claude account: a run moves it
@@ -271,7 +275,7 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
     if action == "press":
         screen = screens.get(answer.get("screen_id") or "")
         if screen is None:
-            action, reason = "maintenance", f"a screen that is not on the known list: {reason}"
+            action, reason = "failed", f"a screen that is not on the known list: {reason}"
         elif not same_window:
             return
         else:
@@ -287,7 +291,7 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
             log.info("%s: Watchdog found it right: %s", label, reason)
         return
     if action == "nudge":
-        if not (same_window and row["idle"] and row["status"] != "maintenance"):
+        if not (same_window and row["idle"] and row["status"] != "failed"):
             log.warning("%s: Watchdog did not nudge: the agent is not idle in its window now (%s)", label, reason)
             return
         tmux.send_text(current.id, " ".join(str(meta["nudge"]).split()))
@@ -300,7 +304,7 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
         return
     if action == "resume":
         if not claude.session_exists(row["session_id"]):
-            action, reason = "maintenance", f"the session to resume is gone: {reason}"
+            action, reason = "failed", f"the session to resume is gone: {reason}"
         else:
             try:
                 spec, _ = workers.spec_for(cfg, claude, state, row)
@@ -322,7 +326,10 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
             worker_turn.fail(cfg, state, turn, error, 0)
         else:
             state.retry_turn(turn["id"], error, worker_turn.MAX_ATTEMPTS)
-            state.set_status(worker_id, "failed", error)
+            if worker_turn.retries_left(state, state.worker(worker_id)):
+                state.set_status(worker_id, "scheduled", error, variant="retrying")
+            else:
+                worker_status.fail_turn(cfg, state, row, None, error)
         log.warning("%s: Watchdog asked to repeat the latest turn: %s", label, reason)
         return _debug(cfg, state, row, action, "vahtovik counted the latest turn as failed, so a later run "
                       "repeats it", reason)
@@ -333,16 +340,13 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
             log.warning("%s: Stopped at a usage limit, and no Claude account can take it now; a later run moves "
                         "it: %s", label, reason)
             return
-        action = "maintenance"  # a session without an account, as with an API key
-    if action == "maintenance":
-        state.set_status(worker_id, "maintenance", reason)
-        log.warning("%s: Needs a person: %s", label, reason)
-        worker_status.notify_watchers(state, state.worker(worker_id), "maintenance", reason=reason)
-        return _send_notice(cfg, state, state.worker(worker_id))  # now, not at the next tick
+        action = "failed"  # a session without an account, as with an API key
     if action == "failed":
-        state.set_status(worker_id, "failed", reason)
-        log.error("%s: Watchdog found the session broken: %s", label, reason)
-        return _debug(cfg, state, row, action, "vahtovik set the status to failed", reason)
+        log.warning("%s: Failed, a person must act: %s", label, reason)
+        # A turn whose window stays open stays open too: the person may go on with it in the window.
+        turn = state.latest_turn(worker_id) if tmux.window(worker_id) is None else None
+        worker_status.fail_turn(cfg, state, row, turn, reason, retry=False)
+        return _send_notice(cfg, state, state.worker(worker_id))  # now, not at the next tick
 
 
 def _debug(cfg: Config, state: State, row, action: str, what: str, reason: str) -> None:
@@ -353,19 +357,17 @@ def _debug(cfg: Config, state: State, row, action: str, what: str, reason: str) 
 
 
 def notify(cfg: Config, state: State, tmux: Tmux) -> None:
-    """Send a notice about each worker that waits for a person, needs attention, or failed for good, unless a
-    person looks at its window. Repeat it every `notify_every`. A blocked worker reports its questions itself, so
+    """Send a notice about each worker that is blocked or failed, unless a person looks at its window. Repeat it
+    every `notify_every`. A blocked worker reports its questions itself, so
     its notice is a reminder: the first comes `notify_blocked_after` after it asked, and repeats every
     `notify_blocked_every`."""
     now = datetime.now(timezone.utc)
     watched = {w.worker for w in tmux.windows() if w.clients}
     for row in state.workers():
-        if row["status"] not in ("blocked", "maintenance", "failed") or row["id"] in watched:
+        if row["status"] not in ("blocked", "failed") or row["id"] in watched:
             continue
         if row["role"] not in cfg.roles:
             continue
-        if row["status"] == "failed" and worker_turn.retries_left(state, row):
-            continue  # a later run retries the turn
         blocked = row["status"] == "blocked"
         last = row["notified_at"]
         every = cfg.watchdog.notify_blocked_every if blocked else cfg.watchdog.notify_every
@@ -382,11 +384,10 @@ def _send_notice(cfg: Config, state: State, row) -> None:
     if row["status"] == "blocked":
         questions = "\n".join(f"- {q}" for q in json.loads(row["questions"] or "[]"))
         subject, body = f"Blocked: {row['title']}", f"{name} is blocked and waits for your answer:\n{questions}"
-    elif row["status"] == "maintenance":
-        subject, body = f"Needs attention: {row['title']}", f"{name} is stuck: {row['status_reason']}"
     else:
         subject = f"Failed: {row['title']}"
-        body = f"{name} failed, and vahtovik stopped retrying: {row['status_reason']}"
+        body = (f"{name} failed, and vahtovik leaves it alone until you act: {row['status_reason']}\n\n"
+                f"Send it a message, which starts its next turn: vahtovik tell {name} --message \"...\"")
     _send(cfg, state, row, subject, body + f"\n\nOpen its session: vahtovik open {name}")
     state.set_notified(row["id"])  # only after the send: if it breaks, notify() sends the notice again
 

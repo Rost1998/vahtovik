@@ -12,7 +12,7 @@ from pathlib import Path
 from .config import ConfigError
 from .util import utc_iso
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 # What brings the rows of an older database up to date: the version it brings them to, and its statements. They run
 # once, in one transaction, at the first start of a newer vahtovik (State._update_rows).
 ROW_UPDATES = {
@@ -21,6 +21,13 @@ ROW_UPDATES = {
     ],
     "4": [  # `waiting` is called `blocked`
         "UPDATE workers SET status = 'blocked' WHERE status = 'waiting'",
+    ],
+    "5": [  # `failed` is for a person now; a worker that vahtovik tries again is `retrying` (3: MAX_ATTEMPTS)
+        "UPDATE workers SET status = 'scheduled', variant = 'retrying' WHERE status = 'failed' AND ("
+        " EXISTS (SELECT 1 FROM artifacts a WHERE a.worker = workers.id AND a.status = 'new' AND a.attempts < 3)"
+        " OR EXISTS (SELECT 1 FROM inbox m WHERE m.worker = workers.id AND m.status = 'new' AND m.attempts < 3)"
+        " OR (scheduled_at IS NOT NULL AND scheduled_attempts < 3))",
+        "UPDATE workers SET status = 'failed' WHERE status = 'maintenance'",
     ],
 }
 SCHEMA = """
@@ -529,16 +536,20 @@ class State:
 
     def pending_workers(self, max_attempts: int, roles: list[str] | None = None) -> list[str]:
         """The workers with new artifacts, with messages in their inbox, or with a scheduled turn that is due,
-        the longest waiting first."""
+        the longest waiting first. Not a `failed` worker: vahtovik leaves it alone until a person's message
+        comes, and then its turn has all that waited."""
         rows = self.rows(
             "SELECT p.worker AS worker, MIN(p.at) AS first FROM ("
             "  SELECT worker, first_seen_at AS at FROM artifacts WHERE status = 'new' AND attempts < ?"
             "  UNION ALL SELECT worker, created_at FROM inbox WHERE status = 'new' AND attempts < ?"
             "  UNION ALL SELECT id, scheduled_at FROM workers WHERE scheduled_at <= ? AND scheduled_attempts < ? "
-            "  AND status IN ('scheduled', 'failed')"
+            "  AND status = 'scheduled'"
             ") p JOIN workers w ON w.id = p.worker WHERE w.archived_at IS NULL "
+            "AND (w.status != 'failed' OR EXISTS (SELECT 1 FROM inbox m WHERE m.worker = w.id AND m.status = 'new' "
+            "     AND m.attempts < ? AND m.sender NOT LIKE 'worker:%')) "
             "AND (? IS NULL OR w.role IN (SELECT value FROM json_each(?))) GROUP BY p.worker ORDER BY first",
-            max_attempts, max_attempts, utc_iso(), max_attempts, None if roles is None else 1, json.dumps(roles or []))
+            max_attempts, max_attempts, utc_iso(), max_attempts, max_attempts, None if roles is None else 1,
+            json.dumps(roles or []))
         return [r["worker"] for r in rows]
 
     # sessions and turns

@@ -11,8 +11,8 @@ plain values. The app calls it in a thread of its own every few seconds. Each wo
 - what it is doing now. Of a running or background worker an AI session writes it from the end of its
   conversation file, again every NOW_AGAIN while the file changes; until then it is the conversation's last step.
   Of the others it is what vahtovik keeps about their status: the reason and questions of a blocked worker, the
-  watchdog's reason or the error of one in maintenance or failed, what a scheduled one waits for, the last turn's
-  summary of a finished one, the task of an idle one.
+  error of a failed or retrying one, what a scheduled one waits for, the last turn's summary of a finished one,
+  the task of an idle one.
 
 Under these, two watch lines: the workers it watches, and those that watch it.
 
@@ -40,7 +40,7 @@ from .tmux import Tmux
 from .util import human, render, utc_iso
 
 GROUPS = [  # the groups of the list, top to bottom, by the status people see; one in none goes to the first
-    ("needs a person", ("blocked", "maintenance", "failed")),
+    ("needs a person", ("blocked", "failed")),
     ("running · background", ("running", "background", "idle")),
     ("scheduled", ("scheduled",)),
     ("finished", ("finished",)),
@@ -621,10 +621,10 @@ def doing_text(state: State, row) -> str:
     if status == "blocked":
         questions = [" ".join(q.split()) for q in json.loads(row["questions"] or "[]")]
         return (reason or worker_status.BLOCKED_REASON) + (": " + " · ".join(questions) if questions else "")
-    if status == "maintenance":
-        return reason or "needs a person"
     if status == "failed":
         return reason or "failed"
+    if statuses.shown(row) == "retrying":
+        return reason or "retrying"
     if status == "scheduled":
         return " ".join((row["scheduled_reason"] or "").split()) or reason or "a scheduled check"
     if status == "finished":
@@ -634,7 +634,7 @@ def doing_text(state: State, row) -> str:
 
 def when(row, now: datetime) -> str:
     """The status column: the status, or for a scheduled worker the time left until its turn."""
-    if row["status"] != "scheduled" or not row["scheduled_at"]:
+    if not statuses.shows_time(row):
         return statuses.shown(row)
     seconds = (datetime.fromisoformat(row["scheduled_at"]) - now).total_seconds()
     return "due now" if seconds <= 0 else f"in {span(seconds)}"

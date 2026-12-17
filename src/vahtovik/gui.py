@@ -43,10 +43,10 @@ TEXT_SHOWN = 300  # a longer text from a script is cut
 ROWS = [  # the rows of the main page, top to bottom, by the status people see; one in none goes to the third
     ("running · background", ("running", "background")),
     ("scheduled", ("scheduled",)),
-    ("blocked · failed · idle", ("blocked", "maintenance", "failed", "idle")),
+    ("blocked · failed · idle", ("blocked", "failed", "idle")),
     ("finished", ("finished",)),
 ]
-NEEDS_PERSON = ("blocked", "maintenance", "failed")  # first in their row
+NEEDS_PERSON = ("blocked", "failed")  # first in their row
 SUMMARY_PLACEHOLDER = "_Not processed yet._"  # what context.md's Summary says before a worker writes it
 DIGEST_FROM = 400  # a Summary shorter than this shows as it is; a longer one gets a short summary on top
 DIGESTS_AT_ONCE = 2
@@ -96,7 +96,8 @@ border-bottom:1px solid var(--line)}
 .role{color:var(--dim)}
 .st{font-weight:600;white-space:nowrap}
 .s-running{color:#2f6fde}.s-background{color:#8e44c9}.s-blocked{color:#c98a00}
-.s-failed,.s-maintenance{color:#d93025}.s-finished{color:#2e9d4f}.s-idle,.s-scheduled,.s-archived{color:var(--dim)}
+.s-failed{color:#d93025}.s-retrying{color:#c4581a}.s-finished{color:#2e9d4f}
+.s-idle,.s-scheduled,.s-archived{color:var(--dim)}
 details{margin-top:1.5rem}
 summary{cursor:pointer}
 .digest{font-size:1rem;margin:.2rem 0 .3rem}
@@ -413,7 +414,7 @@ def _card(state: State, row, extensions: Extensions | None) -> str:
     """A worker's card: its title, a line, what it does, its extensions' lines, its role and its status."""
     lines = [line for a in (extensions.answers(state, row) if extensions else []) for line in a.card][:CARD_LINES]
     status = statuses.shown(row)
-    right = _next_turn(row["scheduled_at"]) if row["status"] == "scheduled" and row["scheduled_at"] else status
+    right = _next_turn(row["scheduled_at"]) if statuses.shows_time(row) else status
     return (f'<a class="card" href="/worker/{escape(row["id"])}">'
             f'<div class="title clamp">{escape(row["title"])}</div>'
             f'<div class="doing clamp">{escape(operations.doing(state, row))}</div>'

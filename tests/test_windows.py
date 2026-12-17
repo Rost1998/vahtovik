@@ -61,7 +61,9 @@ def test_claude_exiting_fails_the_turn_with_its_last_screen_lines(project):
     turn = state.row("SELECT ok, error FROM turns")
     assert turn["ok"] == 0 and turn["error"].startswith("claude exited with code 3: ")
     assert "Boom happened" in turn["error"]
-    assert state.worker(row["id"])["status"] == "failed"
+    current = state.worker(row["id"])
+    assert (current["status"], current["variant"], current["status_reason"][:13]) == ("scheduled", "retrying",
+                                                                                     "try 2 of 3: c")
     assert state.row("SELECT attempts FROM artifacts WHERE id = 'a1'")["attempts"] == 1
 
 

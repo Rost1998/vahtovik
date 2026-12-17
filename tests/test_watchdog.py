@@ -5,7 +5,7 @@ import time
 import pytest
 from conftest import artifact, give, launch_turn, status_action, turn_answer, until, watchdog_answer, work_log
 
-from vahtovik import delivery, knowledge, util, watchdog, workers
+from vahtovik import delivery, inbox, knowledge, util, watchdog, workers
 from vahtovik.stages import worker_turn
 from vahtovik.tmux import Tmux, Window
 
@@ -88,16 +88,18 @@ def test_watchdog_presses_the_keys_of_a_known_screen(project, caplog):
 def test_stuck_turn_pauses_for_a_person_and_the_person_hears_of_it(project):
     cfg, state, claude, tmux, row = _setup(project)
     name = workers.name(row)
-    project.queue({"mode": "interactive", "hang": True}, _answer(row, "maintenance", "Claude Code asks to log in."))
+    project.queue({"mode": "interactive", "hang": True}, _answer(row, "failed", "Claude Code asks to log in."))
     worker_turn.run(cfg, state, claude, tmux, "run1")
     until(lambda: project.hook_answers("UserPromptSubmit"))  # the session started its turn
     watchdog.tick(cfg, state, tmux, claude, "run2")  # the next run's start
     current = state.worker(row["id"])
-    assert (current["status"], current["status_reason"]) == ("maintenance", "Claude Code asks to log in.")
-    assert tmux.window(row["id"]) is not None and state.unfinished_turns()[0]["id"]
+    assert (current["status"], current["status_reason"]) == ("failed", "Claude Code asks to log in.")
+    assert tmux.window(row["id"]) is not None and state.unfinished_turns()[0]["id"]  # the person may go on with it
     notice, = _notices(state)  # one notice: the AI's pick sends the usual one at once
-    assert notice["subject"] == "WATCHDOG: Needs attention: G" and notice["channel"] == "log"
-    assert notice["body"] == f"{name} is stuck: Claude Code asks to log in.\n\nOpen its session: vahtovik open {name}"
+    assert notice["subject"] == "WATCHDOG: Failed: G" and notice["channel"] == "log"
+    assert notice["body"] == (f"{name} failed, and vahtovik leaves it alone until you act: Claude Code asks to log "
+                              f"in.\n\nSend it a message, which starts its next turn: vahtovik tell {name} --message "
+                              f"\"...\"\n\nOpen its session: vahtovik open {name}")
     until(lambda: len(project.calls()) == 2)  # the window's session and the watchdog
     worker_turn.run(cfg, state, claude, tmux, "run2")
     assert len(project.calls()) == 2  # the window still holds the worker: no new session
@@ -113,12 +115,12 @@ def test_screen_that_is_not_on_the_list_needs_a_person(project):
     until(lambda: project.hook_answers("UserPromptSubmit"))  # the session started its turn
     watchdog.check(cfg, state, tmux, claude, "run1")
     current = state.worker(row["id"])
-    assert current["status"] == "maintenance"
+    assert current["status"] == "failed"
     assert current["status_reason"] == "a screen that is not on the known list: It asks to confirm."
     notice, = _notices(state)
-    assert notice["subject"] == "WATCHDOG: Needs attention: G"
-    assert notice["body"].startswith(f"{workers.name(row)} is stuck: a screen that is not on the known list: "
-                                     "It asks to confirm.")
+    assert notice["subject"] == "WATCHDOG: Failed: G"
+    assert notice["body"].startswith(f"{workers.name(row)} failed, and vahtovik leaves it alone until you act: a "
+                                     "screen that is not on the known list: It asks to confirm.")
 
 
 def test_session_that_cannot_be_resumed_needs_a_person(project):
@@ -130,14 +132,14 @@ def test_session_that_cannot_be_resumed_needs_a_person(project):
     project.queue(_answer(row, "resume", "It was killed mid-task."))
     watchdog.check(cfg, state, tmux, claude, "run1")
     current = state.worker(row["id"])
-    assert (current["status"], current["status_reason"]) == ("maintenance",
+    assert (current["status"], current["status_reason"]) == ("failed",
                                                              "the session to resume is gone: It was killed mid-task.")
-    assert [n["subject"] for n in _notices(state)] == ["WATCHDOG: Needs attention: G"]
+    assert [n["subject"] for n in _notices(state)] == ["WATCHDOG: Failed: G"]
 
 
-def test_maintenance_notice_that_breaks_goes_out_at_the_next_tick(project, monkeypatch):
+def test_failed_notice_that_breaks_goes_out_at_the_next_tick(project, monkeypatch):
     cfg, state, claude, tmux, row = _setup(project)
-    project.queue({"mode": "interactive", "hang": True}, _answer(row, "maintenance", "Claude Code asks to log in."))
+    project.queue({"mode": "interactive", "hang": True}, _answer(row, "failed", "Claude Code asks to log in."))
     launch_turn(cfg, state, claude, tmux)
     until(lambda: project.hook_answers("UserPromptSubmit"))
     real = delivery.notice
@@ -147,25 +149,32 @@ def test_maintenance_notice_that_breaks_goes_out_at_the_next_tick(project, monke
     monkeypatch.setattr(delivery, "notice", broken)
     with pytest.raises(OSError):
         watchdog.check(cfg, state, tmux, claude, "run1")
-    assert state.worker(row["id"])["status"] == "maintenance" and _notices(state) == []
+    assert state.worker(row["id"])["status"] == "failed" and _notices(state) == []
     monkeypatch.setattr(delivery, "notice", real)
     watchdog.tick(cfg, state, tmux, claude, "run1")
-    assert [n["subject"] for n in _notices(state)] == ["WATCHDOG: Needs attention: G"]
+    assert [n["subject"] for n in _notices(state)] == ["WATCHDOG: Failed: G"]
 
 
-def test_broken_session_fails_the_turn_and_its_window_closes(project):
+def test_failed_worker_gets_no_turn_until_a_persons_message(project):
     cfg, state, claude, tmux, row = _setup(project)
     project.queue({"mode": "interactive", "hang": True}, watchdog_answer(
         {"worker": workers.name(row), "action": "failed", "reason": "The conversation is too long."},
-        {"worker": "ffffff-elsewhere", "action": "maintenance", "reason": "Not ours."}))
+        {"worker": "ffffff-elsewhere", "action": "failed", "reason": "Not ours."}))
     launch_turn(cfg, state, claude, tmux)
     until(lambda: project.hook_answers("UserPromptSubmit"))  # the session started its turn
     watchdog.tick(cfg, state, tmux, claude, "run1")
+    assert tmux.window(row["id"]) is not None and state.turn("t1")["finished_at"] is None
+    _close(cfg, tmux, row)  # the person closed its window, and did nothing else
     watchdog.tick(cfg, state, tmux, claude, "run1")
-    assert tmux.window(row["id"]) is None
     turn = state.turn("t1")
     assert turn["ok"] == 0 and turn["error"] == "The conversation is too long."
     assert state.row("SELECT attempts FROM artifacts WHERE id = 'a1'")["attempts"] == 1
+    assert state.worker(row["id"])["status"] == "failed"  # it stays failed: no try without the person
+    assert state.pending_workers(worker_turn.MAX_ATTEMPTS) == []
+    inbox.send(state, state.worker(row["id"]), "worker:ffffff", "Are you there?")
+    assert state.pending_workers(worker_turn.MAX_ATTEMPTS) == []  # a worker's message waits too
+    inbox.send(state, state.worker(row["id"]), "person", "Start a new session, then go on.")
+    assert state.pending_workers(worker_turn.MAX_ATTEMPTS) == [row["id"]]
 
 
 def test_done_window_closes_only_after_the_check_says_none(project, caplog):
@@ -245,7 +254,7 @@ def test_no_check_when_nothing_needs_one(project, monkeypatch):
     monkeypatch.setattr(Tmux, "windows", lambda self: [Window(w.id, w.worker, 1) for w in real(self)])
     watchdog.check(cfg, state, tmux, claude, "run1")  # a person looks at it
     monkeypatch.setattr(Tmux, "windows", real)
-    state.set_status(row["id"], "maintenance", "Needs a login.")
+    state.set_status(row["id"], "failed", "Needs a login.")
     watchdog.check(cfg, state, tmux, claude, "run1")  # it waits for a person
     assert _watchdog_calls(project) == []
 
@@ -318,7 +327,8 @@ def test_retry_repeats_a_turn_whose_work_was_lost(project):
     assert (turn["ok"], turn["error"]) == (0, "the watchdog asked to repeat the turn: Its build was killed with the window.")
     artifact_row = state.row("SELECT status, attempts FROM artifacts WHERE id = 'a1'")
     assert (artifact_row["status"], artifact_row["attempts"]) == ("new", 1)
-    assert state.worker(row["id"])["status"] == "failed"
+    current = state.worker(row["id"])
+    assert (current["status"], current["variant"]) == ("scheduled", "retrying")
     assert state.pending_workers(worker_turn.MAX_ATTEMPTS) == [row["id"]]
     assert [n["subject"] for n in _notices(state)] == ["WATCHDOG: Retrying: G"]
 

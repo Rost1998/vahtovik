@@ -138,8 +138,8 @@ def test_every_watcher_hears_each_time_the_watched_worker_stops_working(project)
     state.prompt_submitted(c["id"])
     state.set_status(c["id"], "background", "a download")
     for _ in range(worker_status.MAX_STOP_BLOCKS + 1):  # it reported background work, and none runs
-        worker_status.on_stop(state, c["id"], {"background_tasks": []})
-    assert state.worker(c["id"])["status"] == "maintenance" and "is maintenance now" in heard(a)[3]
+        worker_status.on_stop(cfg, state, c["id"], {"background_tasks": []})
+    assert state.worker(c["id"])["status"] == "failed" and "is failed now" in heard(a)[3]
 
 
 def test_a_watch_needs_a_watcher_and_never_closes_a_loop(project):

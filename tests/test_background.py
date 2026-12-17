@@ -80,21 +80,21 @@ def test_background_that_never_ends_needs_a_person(project):
     cfg, state, tmux, row = _setup(project)
     worker_status.declare(cfg, state, row, "background", reason="waiting for a build")
     for _ in range(worker_status.MAX_STOP_BLOCKS):
-        assert worker_status.on_stop(state, row["id"], {"background_tasks": []})["decision"] == "block"
-    assert worker_status.on_stop(state, row["id"], {"background_tasks": []}) is None
-    assert state.worker(row["id"])["status"] == "maintenance"
+        assert worker_status.on_stop(cfg, state, row["id"], {"background_tasks": []})["decision"] == "block"
+    assert worker_status.on_stop(cfg, state, row["id"], {"background_tasks": []}) is None
+    assert state.worker(row["id"])["status"] == "failed"
     watchdog.notify(cfg, state, tmux)  # the hook sends no notice itself: the watchdog's next tick does
     notice, = state.rows("SELECT * FROM deliveries WHERE origin = 'notice'")
-    assert notice["subject"] == "WATCHDOG: Needs attention: G"
+    assert notice["subject"] == "WATCHDOG: Failed: G"
 
 
 def test_older_claude_code_that_does_not_tell_is_trusted(project):
     cfg, state, _tmux, row = _setup(project)
     worker_status.declare(cfg, state, row, "background", reason="waiting for a build")
-    assert worker_status.on_stop(state, row["id"], {}) is None
+    assert worker_status.on_stop(cfg, state, row["id"], {}) is None
     assert state.worker(row["id"])["status"] == "background"
     worker_status.declare(cfg, state, state.worker(row["id"]), "finished")
-    assert worker_status.on_stop(state, row["id"], {}) is None
+    assert worker_status.on_stop(cfg, state, row["id"], {}) is None
     assert state.worker(row["id"])["status"] == "finished"
 
 

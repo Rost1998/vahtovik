@@ -57,7 +57,7 @@ MATCH, CURRENT_MATCH = "#000000 on #e3c14d", "bold #000000 on #f0883e"  # yellow
 ERROR = "bold #e5534b"
 HEALTH_COLOURS = {board.WELL: "#3fb950", board.LATE: "#d9a21b", board.DOWN: "#e5534b"}  # green, orange, red
 STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "blocked": "bold #d9a21b",
-                 "maintenance": "bold #e5534b", "failed": "bold #e5534b", "finished": "bold #3fb950"}
+                 "failed": "bold #e5534b", "retrying": "bold #db6d28", "finished": "bold #3fb950"}
 
 
 def colour(used: float, total: float) -> str:

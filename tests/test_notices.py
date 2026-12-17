@@ -51,7 +51,7 @@ def test_blocked_gets_a_notice_with_the_questions_a_day_later_that_repeats(proje
                               f"Open its session: vahtovik open {name}")
     assert notice["about"] == row["id"] and "WATCHDOG: Blocked: G" in (
         cfg.root / "data/outbox.md").read_text()
-    _age(state, "notified_at", 23)  # notify_every, 6 hours, is for maintenance and failed workers
+    _age(state, "notified_at", 23)  # notify_every, 6 hours, is for failed workers
     watchdog.tick(cfg, state, tmux)
     assert len(_notices(state)) == 1  # not again before notify_blocked_every
     _age(state, "notified_at", 25)
@@ -79,7 +79,7 @@ def test_a_new_question_starts_the_wait_for_the_notice_again(project):
     assert len(_notices(state)) == 1
 
 
-@pytest.mark.parametrize("status", ["blocked", "maintenance"])
+@pytest.mark.parametrize("status", ["blocked", "failed"])
 def test_notices_do_not_repeat_when_their_interval_is_zero(project, status):
     cfg, state, tmux, row = _setup(project, notify_every=0, notify_blocked_every=0)
     state.set_status(row["id"], status, "Stuck.", ["Why?"])
@@ -105,27 +105,29 @@ def test_failed_worker_gets_a_notice_only_when_retries_are_over(project):
         assert len(_notices(state)) == (1 if attempt == 2 else 0)
     notice = _notices(state)[0]
     assert notice["subject"] == "WATCHDOG: Failed: G"
-    assert "vahtovik stopped retrying: the agent stopped 4 times without running `vahtovik turn`" in notice["body"]
+    assert ("vahtovik leaves it alone until you act: the agent stopped 4 times without running `vahtovik turn`"
+            in notice["body"])
 
 
-def test_maintenance_gets_a_notice_and_a_new_status_period_notifies_again(project):
+def test_failed_gets_a_notice_and_a_new_status_period_notifies_again(project):
     cfg, state, tmux, row = _setup(project, notices=("log", "other"))
-    state.set_status(row["id"], "maintenance", "Claude Code asks to log in again")
+    state.set_status(row["id"], "failed", "Claude Code asks to log in again")
     watchdog.tick(cfg, state, tmux)
     notices = _notices(state)
     assert [n["channel"] for n in notices] == ["log", "other"]
-    assert notices[0]["body"].startswith(f"{row['id']}-g is stuck: Claude Code asks to log in again")
-    state.set_status(row["id"], "maintenance", "the usage limit is reached")
+    assert notices[0]["body"].startswith(f"{row['id']}-g failed, and vahtovik leaves it alone until you act: Claude "
+                                         "Code asks to log in again")
+    state.set_status(row["id"], "failed", "the usage limit is reached")
     watchdog.tick(cfg, state, tmux)
     assert len(_notices(state)) == 4
 
 
 def test_without_notice_channels_the_journal_says_so(project, caplog):
     cfg, state, tmux, row = _setup(project, notices=())
-    state.set_status(row["id"], "maintenance", "Stuck.")
+    state.set_status(row["id"], "failed", "Stuck.")
     watchdog.tick(cfg, state, tmux)
     assert _notices(state) == []
-    assert any("Skipped notice \"WATCHDOG: Needs attention: G\": no channel" in m for m in caplog.messages)
+    assert any("Skipped notice \"WATCHDOG: Failed: G\": no channel" in m for m in caplog.messages)
 
 
 def test_a_notice_names_its_worker_to_the_send_script(project, monkeypatch):
