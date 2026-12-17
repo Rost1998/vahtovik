@@ -30,6 +30,12 @@ AUTH_MODES = ("subscription", "api-key")
 INPUT_COMMANDS = ("status", "log", "tell", "artifact", "worker")  # the vahtovik commands a limited channel may get
 SCOPE_ENV = "VAHTOVIK_ROLES"  # set: vahtovik commands see only workers of these roles (the sessions of limited channels)
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # the names of roles, pollers and accounts; worker keys
+# The person's own statuses (statuses.py): the built-in statuses they may work like, the names they may not take,
+# and the settings each one has.
+STATUS_LIKE = ("finished", "scheduled", "blocked")
+STATUS_TAKEN = ("running", "background", "finished", "scheduled", "blocked", "failed", "idle", "retrying", "archived",
+                "waiting", "maintenance")
+STATUS_KEYS = ("like", "when", "reason", "questions", "group", "color", "roles", "notify")
 RENAMED_KEYS = {"notify_waiting_after": "notify_blocked_after",  # settings of `watchdog` with a new name
                 "notify_waiting_every": "notify_blocked_every"}
 ACCOUNT_GONE = ("{where}: `{key}` is gone: every session takes an account from the pool by its usage; remove it, "
@@ -110,6 +116,21 @@ class InputSettings:
     def limited(self) -> bool:
         """A limited channel's session runs with the guard (channel_guard.py) instead of bypassPermissions."""
         return self.commands is not None
+
+
+@dataclass(frozen=True)
+class Status:
+    """A status of the person's own, from `statuses` in vahtovik.yaml: a variant that works like one of the built-in
+    statuses, and differs in its name, its look and its rules (statuses.py)."""
+    name: str
+    like: str  # one of STATUS_LIKE: vahtovik decides everything by it
+    when: str  # for the workers: when to end a turn with it; it goes into their CLAUDE.md
+    reason_required: bool = False
+    questions_required: bool = True  # only with like: blocked
+    group: str | None = None  # where the board and the web page show it; None: with its `like` status
+    color: str | None = None  # "#rrggbb"; None: the colour of its `like` status
+    roles: list[str] | None = None  # only these roles' workers may use it; None: all roles
+    notify: tuple[timedelta, timedelta] | None = None  # (first notice after, repeat every); None: as its `like`
 
 
 @dataclass
@@ -205,6 +226,7 @@ class Config:
     gui: GuiSettings = field(default_factory=GuiSettings)
     notices: list[str] | None = None  # where notices and usage warnings go; None: every full input channel
     scope: list[str] | None = None  # set: the command runs for a limited channel that sees only these roles
+    statuses: dict[str, Status] = field(default_factory=dict)  # the person's own statuses, in the file's order
 
     def stage(self, stage: str, owner: Role | Poller | None = None, model: str | None = None,
               effort: str | None = None) -> StageSettings:
@@ -234,6 +256,10 @@ class Config:
         if name not in self.pollers:
             raise ConfigError(f"unknown poller {name!r}; known: {', '.join(sorted(self.pollers)) or 'none'}")
         return self.pollers[name]
+
+    def statuses_for(self, role: str) -> list[Status]:
+        """The person's own statuses that a worker of the role may end a turn with."""
+        return [s for s in self.statuses.values() if s.roles is None or role in s.roles]
 
     def notice_channels(self) -> list[str]:
         """Where vahtovik's notices and usage warnings go: `notices`, or every input channel that is not limited."""
@@ -587,6 +613,71 @@ def _load_input(raw: dict, where: str) -> InputSettings:
     return settings
 
 
+def _load_statuses(raw: object, roles: dict[str, Role]) -> dict[str, Status]:
+    """`statuses` of vahtovik.yaml: the person's own statuses."""
+    if not isinstance(raw or {}, dict):
+        raise ConfigError("statuses must be a mapping of status name to settings")
+    found = {}
+    for name, item in (raw or {}).items():
+        name, where = str(name), f"statuses.{name}"
+        if not NAME.fullmatch(name):
+            raise ConfigError(f"{where}: a status name is lowercase letters and digits, with single hyphens between "
+                              "words, such as in-review")
+        if name in STATUS_TAKEN:
+            raise ConfigError(f"{where}: `{name}` is a name of vahtovik's own; give another one")
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where} must be a mapping, such as {{like: blocked, when: ...}}")
+        unknown = set(map(str, item)) - set(STATUS_KEYS)
+        if unknown:
+            raise ConfigError(f"{where}: unknown setting {', '.join(sorted(unknown))}; settings: "
+                              f"{', '.join(STATUS_KEYS)}")
+        like = str(item.get("like") or "")
+        if like not in STATUS_LIKE:
+            raise ConfigError(f"{where}.like must be one of {', '.join(STATUS_LIKE)}: the status vahtovik treats it as")
+        when = item.get("when")
+        if not isinstance(when, str) or not when.strip():
+            raise ConfigError(f"{where}.when must say when a worker ends a turn with it; it goes into the workers' "
+                              "CLAUDE.md")
+        reason = str(item.get("reason", "optional"))
+        if reason not in ("required", "optional"):
+            raise ConfigError(f"{where}.reason must be required or optional")
+        questions = str(item.get("questions", "required"))
+        if "questions" in item and like != "blocked":
+            raise ConfigError(f"{where}.questions is only for a status like blocked: the others take no questions")
+        if questions not in ("required", "optional"):
+            raise ConfigError(f"{where}.questions must be required or optional")
+        group = item.get("group")
+        if group is not None and (not isinstance(group, str) or not group.strip()):
+            raise ConfigError(f"{where}.group must be the title of a group, such as \"needs a person\"")
+        color = item.get("color")
+        if color is not None and not re.fullmatch(r"#[0-9a-fA-F]{6}", str(color)):
+            raise ConfigError(f"{where}.color must be a colour such as \"#d9a21b\" (in quotes: # starts a comment)")
+        status_roles = _names(item, "roles", where)
+        unknown = [r for r in status_roles or [] if r not in roles]
+        if unknown:
+            raise ConfigError(f"{where}.roles: unknown role {', '.join(unknown)}")
+        found[name] = Status(name, like, " ".join(when.split()), reason == "required", questions == "required",
+                             group.strip() if group else None, str(color).lower() if color else None, status_roles,
+                             _notify(item.get("notify"), where))
+    return found
+
+
+def _notify(raw: object, where: str) -> tuple[timedelta, timedelta] | None:
+    """A status's `notify`: when the first notice comes, and how often it repeats; 0 is at once, or never again."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(map(str, raw)) - {"after", "every"}:
+        raise ConfigError(f"{where}.notify must be a mapping with after and every, such as {{after: 4h, every: 24h}}")
+    times = []
+    for key in ("after", "every"):
+        value = raw.get(key, 0)
+        try:
+            times.append(timedelta(0) if value in (0, "0", None) else parse_interval(value))
+        except ConfigError as exc:
+            raise ConfigError(f"{where}.notify.{key}: {exc}") from None
+    return times[0], times[1]
+
+
 def _check_name(name: str, what: str, path: Path) -> None:
     if not NAME.fullmatch(name):
         raise ConfigError(f"{path}: the {what} name {name!r} must be lowercase letters and digits, "
@@ -688,6 +779,7 @@ def load(root: Path | None = None) -> Config:
         unknown = [r for r in (channel.input.roles or []) if r not in roles] if channel.input else []
         if unknown:
             raise ConfigError(f"channel {channel.name!r}: input.roles: unknown role {', '.join(unknown)}")
+    statuses = _load_statuses(raw.get("statuses"), roles)
     notices = _names(raw, "notices", "vahtovik.yaml")
     unknown = [c for c in notices or [] if c not in channels]
     if unknown:
@@ -716,4 +808,5 @@ def load(root: Path | None = None) -> Config:
         gui=_load_gui(raw.get("gui")),
         notices=notices,
         scope=scope,
+        statuses=statuses,
     )

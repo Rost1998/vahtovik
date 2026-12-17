@@ -46,6 +46,7 @@ ROWS = [  # the rows of the main page, top to bottom, by the status people see; 
     ("blocked · failed · idle", ("blocked", "failed", "idle")),
     ("finished", ("finished",)),
 ]
+BOARD_ROWS = {"needs a person": "blocked · failed · idle"}  # a group of the terminal list -> the row of this page
 NEEDS_PERSON = ("blocked", "failed")  # first in their row
 SUMMARY_PLACEHOLDER = "_Not processed yet._"  # what context.md's Summary says before a worker writes it
 DIGEST_FROM = 400  # a Summary shorter than this shows as it is; a longer one gets a short summary on top
@@ -381,46 +382,58 @@ def page(cfg: Config, state: State, extensions: Extensions | None = None) -> str
     old = [r for r in rows if operations.finished_long_ago(r)]
     current = [r for r in rows if not operations.finished_long_ago(r)]
     sections = []
-    for number, (label, _statuses) in enumerate(ROWS):
-        members = [r for r in current if _row_of(r) == number]
+    grouped = statuses.grouped(cfg, ROWS, BOARD_ROWS)  # with the person's own statuses
+    for label, _statuses in grouped:
+        members = [r for r in current if _row_of(grouped, r) == label]
         if label == "scheduled":
             members.sort(key=lambda r: r["scheduled_at"] or "")
         members.sort(key=lambda r: r["status"] not in NEEDS_PERSON)  # stable: the order above stays
         if members:
-            sections.append(f"<h2>{label}</h2>" + _cards(state, members, extensions))
+            sections.append(f"<h2>{escape(label)}</h2>" + _cards(cfg, state, members, extensions))
     body = "".join(sections) or '<p class="muted">No workers.</p>'
     if old:
         hours = operations.FINISHED_SHOWN // timedelta(hours=1)
         body += (f'<details id="finished"><summary>finished more than {hours} hours ago ({len(old)})</summary>'
-                 f"{_cards(state, old, None)}</details>")
+                 f"{_cards(cfg, state, old, None)}</details>")
     return _document(_header(cfg, state, "vahtovik") + body)
 
 
-def _row_of(row) -> int:
-    """The number of the row that the worker is in: by the status people see, else by its built-in status; a
-    status of no row goes to the third."""
-    for name in (statuses.shown(row), row["status"]):
-        found = next((number for number, (_, names) in enumerate(ROWS) if name in names), None)
-        if found is not None:
-            return found
-    return 2
+def _row_of(grouped: list[tuple[str, tuple[str, ...]]], row) -> str:
+    """The title of the row that the worker is in (statuses.group_of); a status of no row goes to the third."""
+    found = statuses.group_of(grouped, row)
+    names = {name for _, names in grouped for name in names}
+    return found if statuses.shown(row) in names or row["status"] in names else ROWS[2][0]
 
 
-def _cards(state: State, rows: list, extensions: Extensions | None) -> str:
-    return '<div class="cards">' + "".join(_card(state, r, extensions) for r in rows) + "</div>"
+def _status(cfg: Config, row, text: str) -> str:
+    """The worker's status as the page shows it: in the colour of its status, a person's own status in its own
+    colour, or else in that of its built-in status."""
+    name = statuses.shown(row)
+    if name in statuses.BUILT_IN or name in statuses.VARIANTS:
+        return f'<span class="st s-{escape(name)}">{escape(text)}</span>'
+    own = statuses.own(cfg, row)
+    color = f' style="color:{escape(own.color)}"' if own and own.color else ""
+    return f'<span class="st s-{escape(row["status"])}"{color}>{escape(text)}</span>'
 
 
-def _card(state: State, row, extensions: Extensions | None) -> str:
+def _cards(cfg: Config, state: State, rows: list, extensions: Extensions | None) -> str:
+    return '<div class="cards">' + "".join(_card(cfg, state, r, extensions) for r in rows) + "</div>"
+
+
+def _card(cfg: Config, state: State, row, extensions: Extensions | None) -> str:
     """A worker's card: its title, a line, what it does, its extensions' lines, its role and its status."""
     lines = [line for a in (extensions.answers(state, row) if extensions else []) for line in a.card][:CARD_LINES]
     status = statuses.shown(row)
-    right = _next_turn(row["scheduled_at"]) if statuses.shows_time(row) else status
+    right = status
+    if statuses.shows_time(row):
+        right = f"{row['variant']} · {_next_turn(row['scheduled_at'])}" if row["variant"] else \
+            _next_turn(row["scheduled_at"])
     return (f'<a class="card" href="/worker/{escape(row["id"])}">'
             f'<div class="title clamp">{escape(row["title"])}</div>'
             f'<div class="doing clamp">{escape(operations.doing(state, row))}</div>'
             + "".join(f'<div class="extra">{escape(_cut(line))}</div>' for line in lines)
             + f'<div class="foot"><span class="role">[{escape(row["role"])}]</span>'
-              f'<span class="st s-{escape(status)}">{escape(right)}</span></div></a>')
+              f'{_status(cfg, row, right)}</div></a>')
 
 
 def _next_turn(at: str) -> str:
@@ -442,14 +455,15 @@ def worker_page(cfg: Config, state: State, worker_id: str, extensions: Extension
     row = state.worker(worker_id)
     if row is None or (cfg.scope is not None and row["role"] not in cfg.scope):
         return None
-    status = "archived" if row["archived_at"] else statuses.shown(row)
+    status = '<span class="st s-archived">archived</span>' if row["archived_at"] else \
+        _status(cfg, row, statuses.shown(row))
     facts = _facts(cfg, state, row)
     for answer in extensions.answers(state, row) if extensions else []:
         if answer.error:
             facts.append((answer.skill, f'<span class="muted">{escape(_cut(answer.error))}</span>'))
         facts += [(r["label"], _link(_cut(r["text"]), r["url"])) for r in answer.rows]
     body = (f'<div class="head"><h1>{escape(row["title"])}</h1><span><span class="role">[{escape(row["role"])}]'
-            f'</span> <span class="st s-{escape(status)}">{escape(status)}</span></span></div>'
+            f'</span> {status}</span></div>'
             f'<div class="muted">{escape(workers.name(row))}</div>'
             "<dl>" + "".join(f"<dt>{escape(label)}</dt><dd>{value}</dd>" for label, value in facts) + "</dl>")
     artifacts = list(reversed(state.worker_artifacts(row["id"])))

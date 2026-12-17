@@ -29,7 +29,7 @@ SHARED = "shared"
 SPECIALIZED = "skills"
 WORKER_RULES = "workers"  # knowledge/shared/workers: the rules of every worker, also in its system prompt
 AGENT_SKILL = "vahtovik"
-AGENT_TASKS = ("knowledge", "roles", "pollers", "workers", "artifacts", "tell", "channel")
+AGENT_TASKS = ("knowledge", "roles", "pollers", "statuses", "workers", "artifacts", "tell", "channel")
 WATCHDOG_SKILL = "watchdog"
 LINKS = Path(".claude") / "skills"  # where Claude Code finds a session's skills, in its folder
 

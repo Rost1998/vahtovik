@@ -51,13 +51,11 @@ WATCH_SHOWN = 2  # entries of a watch line shown at once: the box scrolls to the
 ENTRY_X = 17  # where a watch line's entries begin: after the worker's margin, the watch line's, and the label
 FLASH = 1.5  # seconds a worker's block flashes after a jump to it
 FILTER_SHOWN = 40  # characters of the names chosen, on a part of the filter line
-STATUSES = tuple(status for _title, statuses in board.GROUPS for status in statuses)
+STATUSES = tuple(status for _title, statuses in board.GROUPS for status in statuses)  # without the person's own
 LIST_ACTIONS = {"accounts", "old", "choose", "clear_filter", "search", "search_next", "clear_search"}  # not on a page
 MATCH, CURRENT_MATCH = "#000000 on #e3c14d", "bold #000000 on #f0883e"  # yellow, and orange for the current one
 ERROR = "bold #e5534b"
 HEALTH_COLOURS = {board.WELL: "#3fb950", board.LATE: "#d9a21b", board.DOWN: "#e5534b"}  # green, orange, red
-STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "blocked": "bold #d9a21b",
-                 "failed": "bold #e5534b", "retrying": "bold #db6d28", "finished": "bold #3fb950"}
 
 
 def colour(used: float, total: float) -> str:
@@ -201,7 +199,7 @@ def worker_lines(worker: board.Worker, description: board.Text, doing: board.Tex
     head.append(" │ ", style="dim")
     head.append(fit(worker.role, widths["role"]), style="dim")
     head.append(" │ ", style="dim")
-    head.append(fit(worker.when, widths["when"]), style=STATUS_STYLES.get(worker.status, "dim"))
+    head.append(fit(worker.when, widths["when"]), style=worker.style)
     head.append(" │ ", style="dim")
     head.append(worker.model, style="dim")
     about = Line(description.text, style="" if description.at else "dim italic")
@@ -226,7 +224,7 @@ def link_line(link: board.Link, width: int) -> Line:
     line = Line(no_wrap=True, overflow="ellipsis")
     line.append(fit(link.name, width))
     line.append("  ")
-    line.append(link.status, style=STATUS_STYLES.get(link.status, "dim"))
+    line.append(link.status, style=link.style)
     return line
 
 
@@ -279,19 +277,22 @@ def filtered(groups: tuple[board.Group, ...], chosen: Filter) -> tuple[board.Gro
     return tuple(found)
 
 
-def filter_text(kind: str, chosen: frozenset[str]) -> str:
-    """A part of the filter line, such as "roles: all ▾" or "statuses: running, blocked ▾"."""
-    names = ", ".join(sorted(chosen, key=lambda name: (STATUSES.index(name) if name in STATUSES else 0, name)))
+def filter_text(kind: str, chosen: frozenset[str], order: tuple[str, ...] = STATUSES) -> str:
+    """A part of the filter line, such as "roles: all ▾" or "statuses: running, blocked ▾". `order`: the statuses,
+    as the list groups them (board.Board.order)."""
+    names = ", ".join(sorted(chosen, key=lambda name: (order.index(name) if name in order else 0, name)))
     if len(names) > FILTER_SHOWN:
         names = names[:FILTER_SHOWN - 1] + "…"
     return f"{kind}: {names or 'all'} ▾"
 
 
-def choices(kind: str, groups: tuple[board.Group, ...], chosen: frozenset[str]) -> list[tuple[str, int]]:
+def choices(kind: str, groups: tuple[board.Group, ...], chosen: frozenset[str],
+            order: tuple[str, ...] = STATUSES) -> list[tuple[str, int]]:
     """What a filter's list of choices offers, with how many workers of the list have each: the roles of the
-    workers, and those chosen before; or all the statuses, in the order of the groups."""
+    workers, and those chosen before; or all the statuses, in the order of the groups (`order`), and a status of
+    no group that a worker has, such as one that vahtovik.yaml no longer defines."""
     counts = Counter(w.role if kind == "roles" else w.status for g in groups for w in g.workers)
-    names = sorted(set(counts) | chosen) if kind == "roles" else list(STATUSES)
+    names = sorted(set(counts) | chosen) if kind == "roles" else [*order, *sorted(set(counts) - set(order))]
     return [(name, counts.get(name, 0)) for name in names]
 
 
@@ -1002,7 +1003,8 @@ class BoardApp(App):
     def _draw_filter(self) -> None:
         """The filter line: what each filter keeps, and how many of the workers the list shows."""
         for kind in ("roles", "statuses"):
-            self.query_one(f"#filter-{kind}", FilterPart).update(filter_text(kind, getattr(self.filter, kind)))
+            self.query_one(f"#filter-{kind}", FilterPart).update(filter_text(kind, getattr(self.filter, kind),
+                                                                             self.board.order))
         clear = self.query_one("#filter-clear", FilterPart)
         clear.update("× clear")
         clear.set_class(bool(self.filter), "shown")
@@ -1068,7 +1070,7 @@ class BoardApp(App):
             return
         self.choosing = kind
         chosen = getattr(self.filter, kind)
-        offered = choices(kind, self.snapshot.groups if self.snapshot else (), chosen)
+        offered = choices(kind, self.snapshot.groups if self.snapshot else (), chosen, self.board.order)
         width = max([len(name) for name, _ in offered] or [0])
         box = self.query_one("#choices", Choices)
         box.clear_options()

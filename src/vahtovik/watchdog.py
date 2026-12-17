@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import account_moves, accounts, delivery, knowledge, windows, worker_status, workers
+from . import account_moves, accounts, delivery, knowledge, statuses, windows, worker_status, workers
 from .claude_session import Claude, SessionSpec
 from .config import Config
 from .stages import worker_turn
@@ -357,32 +357,34 @@ def _debug(cfg: Config, state: State, row, action: str, what: str, reason: str) 
 
 
 def notify(cfg: Config, state: State, tmux: Tmux) -> None:
-    """Send a notice about each worker that is blocked or failed, unless a person looks at its window. Repeat it
-    every `notify_every`. A blocked worker reports its questions itself, so
-    its notice is a reminder: the first comes `notify_blocked_after` after it asked, and repeats every
-    `notify_blocked_every`."""
+    """Send a notice about each worker whose status the person hears of (statuses.notice_times): a failed one at
+    once, repeated every `notify_every`; a blocked one, which reports its questions itself, as a reminder that
+    comes `notify_blocked_after` after it asked and repeats every `notify_blocked_every`; one in a status of the
+    person's own by its `notify`. Not while a person looks at its window."""
     now = datetime.now(timezone.utc)
     watched = {w.worker for w in tmux.windows() if w.clients}
     for row in state.workers():
-        if row["status"] not in ("blocked", "failed") or row["id"] in watched:
+        times = statuses.notice_times(cfg, row)
+        if times is None or row["id"] in watched or row["role"] not in cfg.roles:
             continue
-        if row["role"] not in cfg.roles:
-            continue
-        blocked = row["status"] == "blocked"
+        after, every = times
         last = row["notified_at"]
-        every = cfg.watchdog.notify_blocked_every if blocked else cfg.watchdog.notify_every
         if last and (not every or now - datetime.fromisoformat(last) < every):
             continue
-        if blocked and not last and row["status_at"] and (
-                now - datetime.fromisoformat(row["status_at"]) < cfg.watchdog.notify_blocked_after):
+        if not last and row["status_at"] and now - datetime.fromisoformat(row["status_at"]) < after:
             continue
         _send_notice(cfg, state, row)
 
 
 def _send_notice(cfg: Config, state: State, row) -> None:
-    name = workers.name(row)
-    if row["status"] == "blocked":
-        questions = "\n".join(f"- {q}" for q in json.loads(row["questions"] or "[]"))
+    name, own = workers.name(row), statuses.own(cfg, row)
+    questions = "\n".join(f"- {q}" for q in json.loads(row["questions"] or "[]")) if row["status"] == "blocked" \
+        else ""
+    if own is not None:
+        subject = f"{own.name[:1].upper()}{own.name[1:]}: {row['title']}"
+        body = (f"{name} is {own.name}" + (f": {row['status_reason']}" if row["status_reason"] else "")
+                + (f"\nIts questions:\n{questions}" if questions else "") + f"\n\n`{own.name}` means: {own.when}")
+    elif row["status"] == "blocked":
         subject, body = f"Blocked: {row['title']}", f"{name} is blocked and waits for your answer:\n{questions}"
     else:
         subject = f"Failed: {row['title']}"

@@ -49,6 +49,10 @@ ROLE_CHANGED = (
     "what you did before."
 )
 SETTINGS_CHANGED = "You work with {settings} now."
+STATUSES_CHANGED = (
+    "The statuses of this installation that you may end a turn with changed. Your CLAUDE.md, which Claude Code loaded "
+    "again at this start, lists them under \"Ending every turn\": go through that list again."
+)
 READ_MEMORY = "Read your role's memory before you work: `{path}`."
 OPEN_NEW_PROMPT = (
     "A person opened this worker's session. Read CLAUDE.md and context.md, then tell them in a few lines "
@@ -266,6 +270,24 @@ def schedule_text(row) -> str:
             f"{row['scheduled_reason'] or 'a scheduled check'}.")
 
 
+def statuses_text(cfg: Config, role: str) -> str:
+    """For the worker's CLAUDE.md: the person's own statuses that a worker of the role may end a turn with, and
+    when; empty without any."""
+    found = cfg.statuses_for(role)
+    if not found:
+        return ""
+    lines = ["Your installation has statuses of its own too. Each one ends a turn exactly like the built-in status it "
+             "names, and shows its own name to people and to other workers. When its \"when\" fits, end with it "
+             "instead of that built-in status:", ""]
+    for status in found:
+        flags = {"finished": "", "scheduled": ' [--after <6h, 1d, ...> | --at <HH:MM>]',
+                 "blocked": ' --question "<question>"' if status.questions_required else ' [--question "<question>"]'}
+        reason = ' --reason "<what you wait for>"' if status.reason_required else ' [--reason "<what you wait for>"]'
+        lines.append(f"- `vahtovik turn {status.name}{flags[status.like]}{reason}`: like `{status.like}`. "
+                     f"When: {status.when}")
+    return "\n".join(lines) + "\n\n"
+
+
 def roles_text(cfg: Config) -> str:
     return "\n".join(f"- `{r.name}`: {r.description or '(no description)'}" for r in cfg.roles.values()) or "- none"
 
@@ -289,6 +311,7 @@ def write_claude_md(cfg: Config, state: State, row, found: list[knowledge.Skill]
         folder=folder(cfg, row), root=cfg.root, worker_rules=knowledge.worker_rules(cfg).skill_md,
         memory_md=role.memory_md, skills=knowledge.listing(found), roles=roles_text(cfg),
         schedule=schedule_text(row), artifact_schema=schema_path("artifact"), journal=journal.path(cfg),
+        statuses=statuses_text(cfg, role.name),
     )
     (folder(cfg, row) / "CLAUDE.md").write_text(text)
 
@@ -304,7 +327,8 @@ def snapshot(cfg: Config, row, found: list[knowledge.Skill], settings: StageSett
     role = role_of(cfg, row)
     rules = knowledge.worker_rules(cfg)
     snap = {"rules": _hash(rules.body), "role": _hash(role.body), "settings": settings_key(settings),
-            "memory": _hash(role.memory_md.read_text() if role.memory_md.is_file() else "")}
+            "memory": _hash(role.memory_md.read_text() if role.memory_md.is_file() else ""),
+            "statuses": _hash(statuses_text(cfg, role.name))}
     snap.update({f"skill:{s.name}": _hash(s.skill_md.read_text()) for s in found if s.dir != rules.dir})
     snap.update({f"memory:{number}": _hash(text) for number, text in memory.entries(role).items()})
     return snap
@@ -366,6 +390,8 @@ def _changes(cfg: Config, row, seen: dict, snap: dict, found: list[knowledge.Ski
         lines.append(RULES_CHANGED.format(path=knowledge.worker_rules(cfg).skill_md))
     if seen.get("role") != snap["role"]:
         lines.append(ROLE_CHANGED)
+    if seen.get("statuses", snap["statuses"]) != snap["statuses"]:  # a `seen` of an earlier vahtovik has none
+        lines.append(STATUSES_CHANGED)
     paths = {f"skill:{s.name}": s.skill_md for s in found}
     for key in sorted(k for k in {*seen, *snap} if k.startswith("skill:")):
         skill = key.partition(":")[2]

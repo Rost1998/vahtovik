@@ -15,7 +15,8 @@ from pathlib import Path
 
 from . import config as config_mod
 from . import (account_moves, account_setup, accounts, channel_guard, costs, delivery, gui, journal, knowledge,
-               memory, monitor_queue, operations, timer, usage_limits, watchdog, windows, worker_status, workers)
+               memory, monitor_queue, operations, statuses, timer, usage_limits, watchdog, windows, worker_status,
+               workers)
 from .claude_session import Claude
 from .config import EFFORTS, Config, ConfigError
 from .stages import channel_input, worker_turn
@@ -802,7 +803,12 @@ def cmd_check(args) -> int:
                         "answer, is stuck or failed; name one in `notices` in vahtovik.yaml, or give a channel "
                         "`input`")
     print(f"roles: {', '.join(cfg.roles) or 'none'} · pollers: {', '.join(cfg.pollers) or 'none'} · "
-          f"channels: {', '.join(cfg.channels) or 'none'} · skills: {', '.join(knowledge.available(cfg)) or 'none'}")
+          f"channels: {', '.join(cfg.channels) or 'none'} · skills: {', '.join(knowledge.available(cfg)) or 'none'}"
+          + (f" · statuses: {', '.join(cfg.statuses)}" if cfg.statuses else ""))
+    for row in state.workers(cfg.scope):
+        if row["variant"] and row["variant"] not in statuses.VARIANTS and row["variant"] not in cfg.statuses:
+            print(f"note: worker {workers.name(row)} is `{row['variant']}`, a status that `statuses` in vahtovik.yaml "
+                  f"no longer has: it works like `{row['status']}` until it ends its next turn")
     problems = list(dict.fromkeys(problems))
     for problem in problems:
         print(f"problem: {problem}")
@@ -937,7 +943,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("status", help="finished: your work is really done; scheduled: you need another turn later, after "
                                   "--after or at --at, or the one you have scheduled; blocked: you need a person's "
                                   "answer or action; background: you wait for background work you started, which "
-                                  "wakes you when it ends")
+                                  "wakes you when it ends; or a status of your installation that your CLAUDE.md "
+                                  "lists")
     p.add_argument("--importance", choices=worker_status.IMPORTANCE, help="required at the end of an automated turn")
     p.add_argument("--summary", help="the current state in one or two sentences; required at the end of an automated turn")
     p.add_argument("--question", action="append", default=[], help="an open question; repeat for each one")

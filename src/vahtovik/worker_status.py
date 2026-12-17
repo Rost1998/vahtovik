@@ -21,7 +21,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 from . import context_file, inbox, workers
-from .config import Config
+from .config import Config, Status
 from .state import State
 from .util import duration, human, plural, utc_iso
 
@@ -33,7 +33,8 @@ COMMAND = ('`vahtovik turn finished` if your work is really done, or `vahtovik t
            '"<what you wait for>"` (or `--at 08:00`) if you need another turn later, or `vahtovik turn blocked '
            '--question "..."` if you need a '
            "person's answer or action (add `--importance` and `--summary` at the end of an automated turn), or "
-           '`vahtovik turn background --reason "..."` if you wait for background work you started')
+           '`vahtovik turn background --reason "..."` if you wait for background work you started, or a status of '
+           'your installation that your CLAUDE.md lists under "Ending every turn"')
 REPORTED = ("finished", "scheduled", "blocked", "background")  # the statuses an agent reports with `vahtovik turn`
 DONE = ("finished", "scheduled", "blocked")  # statuses of an agent that says it is done
 BLOCKED_REASON = "waiting for a person's answer"  # the reason of a `blocked` worker that gave none
@@ -84,23 +85,34 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
             summary: str | None = None, questions: list[str] | None = None, turn_id: str | None = None,
             reason: str | None = None, check_after: timedelta | None = None, after: timedelta | None = None,
             at: datetime | None = None) -> str:
-    """Record the status the agent gives with `vahtovik turn`. Raises StatusError with what to fix.
+    """Record the status the agent gives with `vahtovik turn`: a built-in one, or one of the person's own
+    statuses that the worker's role may use (config.Status), which is recorded as a variant of the status it works
+    like (statuses.py). Raises StatusError with what to fix.
 
     `reason` says in a few words what the worker waits for; every place that shows the status shows it
     (operations.status_text)."""
     given, status = status, RENAMED.get(status, status)
-    if status not in REPORTED:
-        raise StatusError(f"unknown status {given!r}; give {', '.join(REPORTED[:-1])} or {REPORTED[-1]}")
+    mine = [s.name for s in cfg.statuses_for(row["role"])]
+    if status not in REPORTED and status not in mine:
+        names = [*REPORTED, *mine]
+        why = (f"`{given}` is not for workers of the role {row['role']}" if given in cfg.statuses
+               else f"unknown status {given!r}")
+        raise StatusError(f"{why}; give {', '.join(names[:-1])} or {names[-1]}")
+    own = cfg.statuses.get(status) if status in mine else None
+    variant, status = (own.name, own.like) if own else (None, status)
     questions = [q for q in (questions or []) if q.strip()]
     reason = " ".join((reason or "").split()) or None
+    if own and own.reason_required and not reason:
+        raise StatusError(f'{variant} needs --reason "<in a few words: what you wait for>"')
     if status != "scheduled" and (after is not None or at is not None):
         raise StatusError("--after and --at are for `vahtovik turn scheduled`")
     if status == "background":
         return _declare_background(state, row, reason, check_after, questions)
-    if status == "blocked" and not questions:
-        raise StatusError('blocked needs at least one --question "..."')
+    if status == "blocked" and not questions and (own is None or own.questions_required):
+        raise StatusError(f'{variant or status} needs at least one --question "..."')
     if status in ("finished", "scheduled") and questions:
-        raise StatusError(f"{status} takes no questions; use `vahtovik turn blocked` when you need an answer")
+        raise StatusError(f"{variant or status} takes no questions; use `vahtovik turn blocked` when you need an "
+                          "answer")
     schedule = _schedule(row, after, at, reason) if status == "scheduled" else None
     context = workers.context_md(cfg, row)
     turn = state.turn(turn_id) if turn_id else None
@@ -115,7 +127,7 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
     # A run starts turns by the status and the new artifacts: it must not see the one without the other.
     with state.transaction():
         why = schedule[1] if schedule else reason or (BLOCKED_REASON if status == "blocked" else None)
-        state.set_status(row["id"], status, why, questions=questions)
+        state.set_status(row["id"], status, why, questions=questions, variant=variant)
         if status == "finished":  # the work is really done
             state.set_schedule(row["id"], None)
         elif status == "scheduled":
@@ -124,16 +136,17 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
         if summary:
             state.set_summary(row["id"], summary.strip())
         if ends_turn:
-            output = {"status": status, "importance": importance, "summary": summary, "questions": questions}
+            output = {"status": status, "variant": variant, "importance": importance, "summary": summary,
+                      "questions": questions}
             state.finish_turn(turn_id, True, output, None)
             state.set_seen(row["id"], turn["snapshot"])  # the agent got this turn's notes (workers.status_note)
             state.mark_processed(row["id"], json.loads(turn["artifact_ids"] or "[]"))
             state.touch_worker(row["id"])
-    what = status + (f" ({plural(len(questions), 'question')})" if questions else "")
+    what = (variant or status) + (f" ({plural(len(questions), 'question')})" if questions else "")
     what += f" for {human(datetime.fromisoformat(schedule[0]))}" if schedule else ""
     what += f", importance {importance}" if importance else ""
     log.info("%s: Status %s%s", workers.label(row), what, f": {summary[:150]}" if summary else "")
-    notify_watchers(state, state.worker(row["id"]), status, summary, questions)
+    notify_watchers(state, state.worker(row["id"]), variant or status, summary, questions, own=own)
     if given != status:
         what += f". `{given}` is called `{status}` now: use `vahtovik turn {status}` from now on"
     return f"recorded: status {what}"
@@ -171,7 +184,7 @@ def _declare_background(state: State, row, reason: str | None, check_after: time
 
 
 def notify_watchers(state: State, row, status: str, summary: str | None = None, questions: list[str] = (),
-                    reason: str | None = None) -> None:
+                    reason: str | None = None, own: Status | None = None) -> None:
     """Tell the workers that watch this one (`vahtovik worker watch`) that it stopped working: it ended a turn as
     finished, scheduled or blocked, or it failed and needs a person. The message goes into
     each watcher's inbox, so each watcher gets a turn for it."""
@@ -179,9 +192,10 @@ def notify_watchers(state: State, row, status: str, summary: str | None = None, 
     if not watchers:
         return
     lines = [f"Worker {workers.name(row)} (role {row['role']}, \"{row['title']}\"), which you watch, is {status} now."]
+    lines += [f"`{own.name}` is a status of this installation that works like `{own.like}`: {own.when}"] if own else []
     lines += [f"Summary: {summary.strip()}"] if summary else []
     lines += [f"Its questions: {' / '.join(questions)}"] if questions else []
-    if status == "scheduled" and row["scheduled_at"]:
+    if row["status"] == "scheduled" and row["scheduled_at"]:
         lines.append(f"Its next turn: {human(datetime.fromisoformat(row['scheduled_at']))}: "
                      f"{row['scheduled_reason'] or 'a scheduled check'}")
     lines += [f"Why: {reason.strip()}"] if reason else []

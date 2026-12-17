@@ -38,6 +38,18 @@ usage:                        # the usage limits of the Claude accounts (see REA
                               # for the session's model; the rest, up to 100, is a reserve for vahtovik's own
                               # sessions: channel answers and the watchdog
 
+# statuses:                   # your own statuses, each one works like a built-in one (README, Your own statuses)
+#   in-review:
+#     like: blocked             # finished, scheduled or blocked: vahtovik treats it as that one
+#     when: >                   # for the workers: when to end a turn with it; it goes into their CLAUDE.md
+#       You opened a merge request and wait for a person's review.
+#     reason: required          # required or optional (the default)
+#     questions: optional       # only with like: blocked: required (the default) or optional
+#     group: needs a person     # a group of the terminal list, or a new title
+#     color: "#d9a21b"          # default: the colour of its `like` status
+#     roles: [uv-tracker]       # default: all roles
+#     notify: {after: 4h, every: 24h}   # notices to you; default: those of its `like` status
+
 notices: [local-log]          # where the watchdog's notices and the usage warnings go;
                               # without this line: every input channel that is not limited
 

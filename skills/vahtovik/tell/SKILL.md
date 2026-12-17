@@ -21,6 +21,7 @@ EOF
   - **queued, the agent is busy**: vahtovik types it in when the agent is idle, together with the messages that other workers sent meanwhile, in the order they came;
   - **queued, a person is looking**: vahtovik types it in once they leave and the agent is idle;
   - **queued**: no window: the next run starts a turn with it, within the timer's period (1 minute by default). Through a channel, that is the run you are in.
+- A `failed` worker waits for a person: vahtovik starts no turn for it. The person's message, also one you send for them, releases it, and its next turn has all that waited. Read why it failed first (`uv run vahtovik worker show <worker>`), and say in the message what was fixed. With its window open, the person opens it instead: nothing is typed into a failed worker's window.
 
 ## How to use it
 

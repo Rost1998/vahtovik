@@ -196,6 +196,30 @@ The statuses are `running` (a session works on the worker now), `finished`, `sch
 
 `failed` means that a person must act, and vahtovik leaves the worker alone: it starts no turn for it, types nothing into its window, the watchdog does not check it, and its window, if it has one, stays open. A worker becomes `failed` when its last try broke, or when the watchdog finds something only a person can fix (below). You and the workers that watch it hear of it at once, and the notice repeats every `watchdog.notify_every`. New artifacts and the messages of workers wait. A message from you releases it: `vahtovik tell <worker>`, or typing in `vahtovik open <worker>`; its next turn then has everything that waited. With its window open, open it: vahtovik types nothing into the window of a `failed` worker. Before, vahtovik called a worker that waits for a person `maintenance`, and a worker whose turn broke `failed` even while it still tried again: those are `failed` and `retrying` now.
 
+### Your own statuses
+
+You can add statuses of your own in `statuses:` of `vahtovik.yaml`. Each one is a variant: it works exactly like `finished`, `scheduled` or `blocked` (its `like`), so vahtovik decides by that status what the worker gets next, and the watchdog, the Stop hook and the folding of finished workers treat it so. It differs in what you and the workers see: its name, where and in which colour the list and the web page show it, the rules of its command, and its notices.
+
+```yaml
+statuses:
+  in-review:
+    like: blocked               # finished, scheduled or blocked
+    when: >                     # required: when a worker ends a turn with it
+      You opened a merge request and wait for a person's review.
+    reason: required            # required or optional (the default): `--reason`
+    questions: optional         # only with like: blocked: required (the default) or optional
+    group: needs a person       # a group of the list, or a new title; default: the group of its `like`
+    color: "#d9a21b"            # its colour, in quotes; default: the colour of its `like`
+    roles: [uv-tracker]         # only these roles' workers may use it; default: all roles
+    notify: {after: 4h, every: 24h}   # notices to you while a worker is in it; default: those of its `like`
+```
+
+- A worker ends a turn with it as with a built-in status: `vahtovik turn in-review --reason "waiting for the review of !42"`. A status like `scheduled` takes `--after` or `--at`, one like `blocked` takes `--question`, and `vahtovik turn` checks `reason` and `questions` by the status. Its `CLAUDE.md` lists the statuses its role may use, with their `when`, under "Ending every turn"; when you change them, its next turn says so. Its role's rules can say more about when to use one.
+- `group`: one of the groups of the terminal list (`needs a person`, `running · background`, `scheduled`, `finished`), or a new title. A new group comes right after the group of its `like`, on the list and on the web page; the web page puts a status of `needs a person` in its row "blocked · failed · idle".
+- `notify`: `after` is how long after a worker took the status the first notice comes (0: at once), and `every` how often it repeats (0: never). Without `notify`, a status like `blocked` has the reminders of `blocked`, and the others none.
+- `vahtovik status`, `vahtovik worker list|show` and the notices show its name; `worker list --status in-review` lists its workers. The workers that watch a worker hear its status with its `when`.
+- A worker whose status you remove from `vahtovik.yaml` keeps its name until its next status, and works like its `like` meanwhile; `vahtovik check` names it. The names of vahtovik's own statuses, `idle`, `retrying`, `archived`, and the old `waiting` and `maintenance` are taken.
+
 A run starts a scheduled turn once its time comes, and the agent gets the reason in its prompt. New artifacts or messages give the worker a turn earlier, and its scheduled turn stays. A worker has one scheduled turn at most, and nothing repeats by itself: a worker that checks something again and again ends each of those turns with `scheduled` again, as its role's rules say. A scheduled turn that broke is tried again at the next runs, up to 3 attempts in all, while the worker is `retrying`. You or the vahtovik agent can schedule a worker too: `vahtovik worker schedule <worker> --after 6h|--at 08:00|--off`.
 
 ### The inbox
@@ -528,6 +552,8 @@ The list only shows, as the web page does, except the `Tell:` bar and the `Open 
 - `knowledge/`, `roles/`, `pollers/`: see above. `paths: {data, knowledge, skills, roles, pollers}` in `vahtovik.yaml` can move these folders.
 - `knowledge/credentials/*.env`: all secrets; see The knowledge layer.
 
+`statuses` holds your own statuses (see Your own statuses).
+
 A stage's `timeout` is how long one of its sessions may run: vahtovik then stops the session, with every command it started, and counts it as failed. The defaults are 30 minutes for `monitor` and `input`, 10 for `watchdog` and 2 for `digest`; `0` means no limit. Worker sessions are interactive and have no time limit: the watchdog looks after them.
 
 vahtovik keeps your personal `~/.claude/CLAUDE.md` and parent-folder `CLAUDE.md` files out of its sessions. `claude.config_dir` names the Claude Code profile whose `projects` folder holds the conversations of all accounts; by default it is Claude Code's own profile, `~/.claude`. With `auth: api-key`, it is also the profile of the sessions.
@@ -548,6 +574,7 @@ The root `CLAUDE.md` makes it the vahtovik agent, and loads its skill, [skills/v
 - `knowledge/`: add skills and credentials;
 - `roles/`: set up and change roles;
 - `pollers/`: set up and change pollers;
+- `statuses/`: add and change the installation's own statuses;
 - `workers/`: spawn, merge, split, schedule and archive workers;
 - `artifacts/`: add artifacts to workers;
 - `tell/`: pass messages to workers;
@@ -563,7 +590,7 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 |---|---|
 | `run [--poller P] [--stage input\|monitor\|workers\|deliver] [--force] [--dry-run]` | one cycle; it puts the due sources into the monitoring queue and does not wait for them; `--force` reads every input channel and queues every source, whatever their schedules; `--poller` queues only that poller's sources, starts only the turns of its roles' workers, and leaves the input channels out; `--dry-run` makes vahtovik's channels, and the `send` scripts that the run's workers report with, print instead of send |
 | `open WORKER [--new-session]` | show a worker's session window, starting the session if it is not running |
-| `turn finished\|scheduled\|blocked\|background [--importance I] [--summary S] [--question Q ...] [--reason R] [--after 6h] [--at 08:00] [--check-after 30m]` | for agents: end a turn with the worker's status |
+| `turn finished\|scheduled\|blocked\|background [--importance I] [--summary S] [--question Q ...] [--reason R] [--after 6h] [--at 08:00] [--check-after 30m]` | for agents: end a turn with the worker's status, or with one of `statuses` in vahtovik.yaml that its role may use |
 | `worker spawn ROLE/KEY [--title T] [--skill S ...] [--model M] [--effort E] [--message M] [--watch]` | spawn a worker; inside a worker, that worker is its parent, and watches it with `--watch`; with a message, it starts with it at the next run; `--model` and `--effort` give it its own, over its role's; `--model` takes several, such as `fable,opus` |
 | `worker set WORKER [--model M] [--effort E]` | give a worker its own model or effort, over its role's, from the next start of its session; `--model` takes several, such as `fable,opus`; the value `role` gives it its role's again |
 | `worker watch WORKER [WORKER ...] [--watcher W]` | make a worker watch others: vahtovik tells it each time one of them ends a turn, or fails and needs a person; inside a worker, that worker watches |
