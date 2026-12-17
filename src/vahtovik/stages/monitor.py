@@ -9,6 +9,7 @@ import copy
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 
 import yaml
@@ -23,6 +24,9 @@ log = logging.getLogger(__name__)
 
 MAX_WORKERS_IN_PROMPT = 200
 SCAN_TIMEOUT = 300
+# The monitoring queue (queue.py) monitors several sources at once, in threads: one at a time saves its artifacts,
+# since two may give an artifact to the same worker, or spawn the same one.
+SAVING = threading.Lock()
 COLLECT_AI = "Collect new items from the source by following the source skill."
 COLLECT_SCRIPT = """vahtovik ran the source's scan script, and it found the new items below. Do not run the source's \
 scripts yourself: they would find nothing new. Open an item's link only when the poller's rules need more detail.
@@ -142,7 +146,8 @@ def run(cfg: Config, state: State, claude: Claude, poller: Poller, run_id: str, 
             state.source_failed(poller.name, source.id, result.error or "unknown error")
             continue
         items = result.output["artifacts"]
-        new = sum(artifacts.from_poller(cfg, state, poller, item, source.id) for item in items)
+        with SAVING:
+            new = sum(artifacts.from_poller(cfg, state, poller, item, source.id) for item in items)
         state.source_ok(poller.name, source.id)
         backup.drop()
         notes = result.output.get("notes", "").strip()

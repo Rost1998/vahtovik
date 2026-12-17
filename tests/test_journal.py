@@ -94,7 +94,8 @@ def test_run_writes_its_id_into_the_lock(project):
 
 
 def test_failures_are_logged_with_the_attempt(project):
-    project.queue(monitor_answer(artifact("a1", "g")), {"exit": 1}, {"actions": [work_log()]})
+    project.queue(monitor_answer(artifact("a1", "g")), {"mode": "print", "exit": 1},
+                  {"mode": "interactive", "actions": [work_log()]})
     cli.main(["run", "--force"])
     cfg, state, _ = project.load()
     until(lambda: state.active_worker("r1", "g")["status"] == "failed")

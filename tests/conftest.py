@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from vahtovik import artifacts, inbox, knowledge, watchdog, windows, workers
+from vahtovik import artifacts, inbox, knowledge, monitor_queue, watchdog, windows, workers
 from vahtovik import config as config_mod
 from vahtovik.claude_session import Claude
 from vahtovik.stages import worker_turn
@@ -164,6 +164,7 @@ def project(tmp_path, monkeypatch) -> Project:
     server of its own."""
     socket = f"vahtovik-test-{os.getpid()}-{tmp_path.name}"
     monkeypatch.setattr(Tmux, "use_systemd_run", False)
+    monkeypatch.setattr(monitor_queue, "DETACH", False)  # a run works through the monitoring queue itself
     monkeypatch.setattr(watchdog, "GRACE", timedelta(0))
     monkeypatch.setattr(inbox, "STARTING", timedelta(0))
     yield _project(tmp_path, monkeypatch, socket)
@@ -196,6 +197,7 @@ def _project(tmp_path, monkeypatch, socket: str) -> Project:
 
     (root / "vahtovik.yaml").write_text(yaml.safe_dump({
         "claude": {"binary": str(fake), "config_dir": str(tmp_path / "claude-home"),
+                   "parallel_monitoring": 1,  # one source after another, in the order of poller.yaml
                    "stages": {"monitor": {"effort": "low"}, "worker": {"effort": "high", "max_budget_usd": 1}}},
         "tmux": {"socket": socket},
         "notices": ["log"],

@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS source_state (
     poller TEXT, source_id TEXT, last_run_at TEXT, last_ok_at TEXT, last_error TEXT, last_error_at TEXT,
     PRIMARY KEY (poller, source_id));
+CREATE TABLE IF NOT EXISTS monitor_queue (
+    poller TEXT, source_id TEXT, added_at TEXT, started_at TEXT, keep_schedule INTEGER DEFAULT 0,
+    PRIMARY KEY (poller, source_id));
 CREATE TABLE IF NOT EXISTS workers (
     id TEXT PRIMARY KEY, role TEXT, key TEXT, title TEXT, skills TEXT DEFAULT '[]',
     model TEXT, effort TEXT,
@@ -196,6 +199,29 @@ class State:
 
     def source_failed(self, poller: str, source_id: str, error: str) -> None:
         self._source_set(poller, source_id, last_error=error, last_error_at=utc_iso())
+
+    # the monitoring queue (see queue.py)
+
+    def queue_add(self, poller: str, source_id: str, keep_schedule: bool = False) -> bool:
+        """Put a source into the queue. Returns False if it is there already, waiting or being monitored."""
+        cursor = self.execute("INSERT OR IGNORE INTO monitor_queue (poller, source_id, added_at, keep_schedule) "
+                              "VALUES (?, ?, ?, ?)", poller, source_id, utc_iso(), int(keep_schedule))
+        return cursor.rowcount == 1
+
+    def queued(self) -> list[sqlite3.Row]:
+        """The sources in the queue, the first added first: those being monitored have `started_at`."""
+        return self.rows("SELECT * FROM monitor_queue ORDER BY added_at, rowid")
+
+    def queue_started(self, poller: str, source_id: str) -> None:
+        self.execute("UPDATE monitor_queue SET started_at = ? WHERE poller = ? AND source_id = ?",
+                     utc_iso(), poller, source_id)
+
+    def queue_done(self, poller: str, source_id: str) -> None:
+        self.execute("DELETE FROM monitor_queue WHERE poller = ? AND source_id = ?", poller, source_id)
+
+    def queue_restart(self) -> None:
+        """A new queue process starts: the sources an earlier one was monitoring when it stopped wait again."""
+        self.execute("UPDATE monitor_queue SET started_at = NULL")
 
     # workers
 

@@ -89,15 +89,20 @@ class Tmux:
         """The window of the worker with this id."""
         return next((w for w in self.windows() if w.worker == worker), None)
 
-    def new_window(self, worker: str, title: str, command: list[str], cwd: Path) -> str:
-        """A window for the worker with this id; `title` is the window's name, such as <role>/<key>."""
+    def new_window(self, worker: str | None, title: str, command: list[str], cwd: Path,
+                   env: dict[str, str] | None = None) -> str:
+        """A window for the worker with this id; `title` is the window's name, such as <role>/<key>. Without a
+        worker, it is a window of vahtovik's own, such as the monitoring queue's, which `windows()` leaves out.
+        `env`: more environment variables for the command."""
         self.ensure_session()
         # tmux gives a window the session's history limit when it creates the window
         self._run("set-option", "-t", f"={self.session}:", "history-limit", str(HISTORY), check=False)
+        variables = {"VAHTOVIK_HOME": str(self.cfg.root), **(env or {})}
         window_id = self._run("new-window", "-d", "-t", f"={self.session}:", "-n", title, "-c", str(cwd),
-                              "-e", f"VAHTOVIK_HOME={self.cfg.root}", "-P", "-F", "#{window_id}",
-                              "--", *command).stdout.strip()
-        self._run("set-option", "-w", "-t", window_id, OPTION, worker, check=False)
+                              *(arg for name, value in variables.items() for arg in ("-e", f"{name}={value}")),
+                              "-P", "-F", "#{window_id}", "--", *command).stdout.strip()
+        if worker:
+            self._run("set-option", "-w", "-t", window_id, OPTION, worker, check=False)
         return window_id
 
     def capture(self, target: str, colours: bool = False, start: int | str | None = None,

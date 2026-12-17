@@ -15,10 +15,10 @@ from pathlib import Path
 
 from . import config as config_mod
 from . import (account_moves, account_setup, accounts, channel_guard, costs, delivery, gui, journal, knowledge,
-               memory, operations, timer, usage_limits, watchdog, windows, worker_status, workers)
+               memory, monitor_queue, operations, timer, usage_limits, watchdog, windows, worker_status, workers)
 from .claude_session import Claude
 from .config import EFFORTS, Config, ConfigError
-from .stages import channel_input, monitor, worker_turn
+from .stages import channel_input, worker_turn
 from .state import State
 from .tmux import Tmux, TmuxError
 from .util import LockBusy, duration, file_lock, human, plural, utc_iso
@@ -55,9 +55,12 @@ def _nothing_due(cfg: Config, state: State, pollers, now: datetime, stage: str |
         return "no worker turn can start"
     if stage == "input":
         return "no messages to answer"
+    queued = {row["poller"] for row in state.queued()}
     nexts = [(p, _poller_next(state, p, now)) for p in pollers]
-    text = ", ".join(f"{p.name} in {duration((at - now).total_seconds())}" for p, at in nexts if at) or (
-        "no enabled pollers" if not pollers else "no sources")
+    text = ", ".join(f"{p.name} in {duration((at - now).total_seconds())}" for p, at in nexts
+                     if at and p.name not in queued) or ("no enabled pollers" if not pollers else
+                                                          "no sources" if not queued else "")
+    text = "; ".join(filter(None, [monitor_queue.describe(state), text]))
     first = state.next_scheduled(roles)
     if first:
         text += f"; next scheduled turn: {workers.name(first)} {_left(first['scheduled_at'])}"
@@ -113,15 +116,22 @@ def _run(cfg: Config, state: State, args, run_id: str) -> int:
     now = datetime.now(timezone.utc)
     pollers = [cfg.poller(args.poller)] if args.poller else [p for p in cfg.pollers.values() if p.enabled]
     roles = list(pollers[0].roles) if args.poller else None  # --poller: only the turns of its roles' workers
-    sources = {p.name: _due_sources(state, p, now, args.force) for p in pollers} \
-        if args.stage in (None, "monitor") else {}
+    monitoring = args.stage in (None, "monitor")
+    queued_before = monitor_queue.in_queue(state)
+    sources = {p.name: _due_sources(state, p, now, args.force) for p in pollers} if monitoring else {}
     # Work waits when no Claude account can take a session of its model: per poller and per worker.
     models = [cfg.stage("monitor", p).model for p in pollers if sources.get(p.name)]
     models += worker_turn.models_due(cfg, state, tmux, roles) if args.stage in (None, "workers") else []
     account_moves.announce(cfg, state, tmux, models, args.dry_run)
-    sources = {p.name: found for p in pollers if (found := sources.get(p.name))
-               and not accounts.waits(cfg, state, model=cfg.stage("monitor", p).model)}
+    sources = monitor_queue.fresh({p.name: found for p in pollers if (found := sources.get(p.name))
+                                   and not accounts.waits(cfg, state, model=cfg.stage("monitor", p).model)},
+                                  queued_before)
     due = [p for p in pollers if sources.get(p.name)]
+    # Monitoring works in the queue's own process: a run adds the due sources and goes on (monitor_queue.py). It
+    # starts the process when sources wait in the queue and none works, also when this run adds none.
+    detach = monitor_queue.detached()
+    restart = monitoring and not due and not monitor_queue.alive(cfg) and bool(
+        monitor_queue.waiting(cfg, state, started_too=True))
     # Reading the channels comes before the run's first line: a read that finds nothing writes no line.
     reading = args.stage in (None, "input") and not args.poller
     for channel in channel_input.due(cfg, state, now, args.force) if reading else []:
@@ -133,29 +143,35 @@ def _run(cfg: Config, state: State, args, run_id: str) -> int:
     # (claude.parallel_turns, or an open window) start as soon as they can.
     turns_wait = args.stage in (None, "workers") and worker_turn.can_start(cfg, state, tmux, roles)
     retry = args.stage in (None, "deliver") and bool(state.retryable_deliveries(delivery.MAX_ATTEMPTS))
-    if not inputs and not due and not turns_wait and not retry:
+    if not inputs and not due and not restart and not turns_wait and not retry:
         waits = account_moves.waiting_text(state)
         log.info("Nothing due: %s", f"new work waits for {'; '.join(waits)}" if waits
                  else _nothing_due(cfg, state, pollers, now, args.stage, roles))
         return 0
     flags = [name for name, on in (("forced", args.force), ("dry run", args.dry_run)) if on]
     flags += [f"stage {args.stage}"] if args.stage else []
-    what = ", ".join([*(f"messages in {c.name}" for c in inputs), *(p.name for p in due)]) or (
+    what = ", ".join([*(f"messages in {c.name}" for c in inputs), *(p.name for p in due),
+                      *(["the monitoring queue"] if restart else [])]) or (
         "worker turns" if turns_wait else "retrying failed messages")
     log.info("Started run: %s%s", what, f" ({', '.join(flags)})" if flags else "")
     started = time.monotonic()
     raw_dir = cfg.runs_dir(run_id)
     new = turns = answered = 0
+    queued: list[str] = []
     state.start_run(run_id)
     status = "ok"
     try:
         # Messages first: what the channel agent changes, such as added artifacts, counts in this run.
         for channel in inputs:
             answered += channel_input.answer(cfg, state, claude, channel, run_id, raw_dir, args.dry_run)
-        for poller in due:
-            new += monitor.run(cfg, state, claude, poller, run_id, raw_dir, sources[poller.name])
-            for source in sources[poller.name] if args.stage is None else []:
-                state.set_source_run(poller.name, source.id)
+        if due or restart:
+            # --stage monitor leaves the sources' schedules as they were
+            queued = monitor_queue.add(state, {p.name: sources[p.name] for p in due}, args.stage is not None)
+            if detach:
+                monitor_queue.start(cfg, tmux)
+            else:
+                found, began = monitor_queue.work(cfg, state, claude, tmux, run_id, turns=args.stage is None)
+                new, turns = new + found, turns + began
         if args.stage in (None, "workers"):
             turns += len(worker_turn.run(cfg, state, claude, tmux, run_id, roles))
         if args.stage in (None, "deliver"):
@@ -166,11 +182,25 @@ def _run(cfg: Config, state: State, args, run_id: str) -> int:
         raise
     finally:
         state.finish_run(run_id, status)
-    # The turns go on in their windows: their results come to the journal as the agents report them.
-    done = [plural(new, "new artifact"), f"{plural(turns, 'worker turn')} started"]
+    # The turns go on in their windows, and monitoring in the queue's process: their results come to the journal
+    # as they go.
+    done = [f"{plural(len(queued), 'source')} queued for monitoring"] if detach and queued else \
+        [] if detach else [plural(new, "new artifact")]
+    done += [f"{plural(turns, 'worker turn')} started"]
     done += [f"{plural(answered, 'message')} answered"] if inputs else []
     log.info("Finished run in %s: %s, $%.2f", duration(time.monotonic() - started), ", ".join(done),
              state.run_cost(run_id))
+    return 0
+
+
+def cmd_queue(args) -> int:
+    """The monitoring queue's own process, which a run starts in a tmux window (monitor_queue.py)."""
+    cfg, state = _load(who=args.id, echo=sys.stderr.isatty())
+    try:
+        monitor_queue.work(cfg, state, Claude(cfg), Tmux(cfg), args.id, own=True)
+    except Exception as exc:
+        log.error("Failed the monitoring queue: %s; the next run starts it again", _describe(exc))
+        raise
     return 0
 
 
@@ -1028,6 +1058,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("window", help=argparse.SUPPRESS)
     p.add_argument("spec")
     p.set_defaults(func=cmd_window)
+
+    p = sub.add_parser("queue", help=argparse.SUPPRESS)
+    p.add_argument("id")
+    p.set_defaults(func=cmd_queue)
 
     p = sub.add_parser("hook", help=argparse.SUPPRESS)
     p.add_argument("event", choices=["prompt", "stop", "stop-failure", "compact", "guard"])

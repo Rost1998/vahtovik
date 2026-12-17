@@ -59,6 +59,7 @@ class ClaudeSettings:
     effort: str = "high"
     stages: dict[str, dict] = field(default_factory=dict)
     parallel_turns: int = 5  # the most worker turns that work at once; the rest start at a later run
+    parallel_monitoring: int = 10  # the most sources that the monitoring queue monitors at once
 
 
 @dataclass
@@ -444,10 +445,11 @@ def _load_claude(raw: dict, root: Path) -> ClaudeSettings:
     settings.model = str(raw.get("model", settings.model))
     settings.effort = check_effort(raw.get("effort", settings.effort), "claude") or settings.effort
     settings.stages = _stage_overrides(raw.get("stages"), "claude.stages")
-    parallel = raw.get("parallel_turns", settings.parallel_turns)
-    if isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1:
-        raise ConfigError("claude.parallel_turns must be a whole number, 1 or more")
-    settings.parallel_turns = parallel
+    for name in ("parallel_turns", "parallel_monitoring"):
+        parallel = raw.get(name, getattr(settings, name))
+        if isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1:
+            raise ConfigError(f"claude.{name} must be a whole number, 1 or more")
+        setattr(settings, name, parallel)
     return settings
 
 

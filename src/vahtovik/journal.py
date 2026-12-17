@@ -30,8 +30,9 @@ def path(cfg: Config) -> Path:
 
 def who_from_env(env: Mapping[str, str] | None = None) -> str:
     env = os.environ if env is None else env
-    if env.get("VAHTOVIK_RUN"):
-        return f"run {env['VAHTOVIK_RUN']}"
+    run = env.get("VAHTOVIK_RUN")
+    if run:  # a run's id, or the monitoring queue's (queue-261017-140312), which says what it is itself
+        return run if run.startswith("queue-") else f"run {run}"
     return "interactive" if env.get("VAHTOVIK_WORKER") else "manual"
 
 
