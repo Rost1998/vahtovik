@@ -163,7 +163,8 @@ def check(cfg: Config, state: State, tmux: Tmux, claude: Claude, run_id: str | N
         if answer["worker"] in by_name:
             session = by_name.pop(answer["worker"])
             state.worker_checked(session.worker["id"])  # only an answer counts as a check
-            _act(cfg, state, tmux, claude, session, answer, skill.meta, screens)
+            with windows.starting(cfg):  # it may open the session again, while the monitoring queue starts turns
+                _act(cfg, state, tmux, claude, session, answer, skill.meta, screens)
     log.info("Watchdog: Finished a check in %s, $%.2f", duration(result.duration_s), result.cost_usd)
 
 

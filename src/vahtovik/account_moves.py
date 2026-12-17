@@ -144,6 +144,11 @@ def move(cfg: Config, state: State, tmux: Tmux, claude: Claude, row, window: Win
     """Close the worker's window, and open its session again unless its agent was done: on another account, or
     with the next of the worker's models that an account can take (workers.settings_of). Returns 1 if the window
     was closed, 0 if the worker has to wait."""
+    with windows.starting(cfg):
+        return _move(cfg, state, tmux, claude, row, window, account)
+
+
+def _move(cfg: Config, state: State, tmux: Tmux, claude: Claude, row, window: Window, account: str) -> int:
     label, record = workers.label(row), state.window_record(row["id"])
     done = bool(row["idle"]) and row["status"] in DONE
     if not done and workers.waits(cfg, state, row):

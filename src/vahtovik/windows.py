@@ -11,7 +11,10 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,12 +23,33 @@ from .claude_session import Claude, SessionSpec
 from .config import Config
 from .state import State
 from .tmux import Tmux
-from .util import LockBusy
+from .util import LockBusy, file_lock
 
 log = logging.getLogger(__name__)
 
 BUSY_EXIT = 75
 TERMINAL_VARS = ("TERM", "COLORTERM", "TMUX", "TMUX_PANE")  # from the window, not from whoever started it
+STARTING_LOCK = ".windows.lock"
+_starting = threading.local()
+
+
+@contextmanager
+def starting(cfg: Config) -> Iterator[None]:
+    """Decide on and open worker windows alone: the run and the monitoring queue (queue.py) both start turns, and
+    without this both could start one for the same worker. A code path that holds it may take it again."""
+    if getattr(_starting, "depth", 0):
+        _starting.depth += 1
+        try:
+            yield
+        finally:
+            _starting.depth -= 1
+        return
+    with file_lock(cfg.data_dir / STARTING_LOCK, wait=True):
+        _starting.depth = 1
+        try:
+            yield
+        finally:
+            _starting.depth = 0
 
 
 def launch(cfg: Config, state: State, tmux: Tmux, claude: Claude, spec: SessionSpec, purpose: str,

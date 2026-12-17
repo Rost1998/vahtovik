@@ -39,6 +39,11 @@ def run(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str,
     if not Tmux.installed():
         log.error("Skipped worker turns: tmux is not installed")
         return []
+    with windows.starting(cfg):
+        return _start(cfg, state, claude, tmux, run_id, roles)
+
+
+def _start(cfg: Config, state: State, claude: Claude, tmux: Tmux, run_id: str, roles: list[str] | None) -> list[str]:
     started, held = [], 0
     for worker_id in state.pending_workers(MAX_ATTEMPTS, roles):
         row = state.worker(worker_id)

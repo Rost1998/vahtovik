@@ -1,11 +1,13 @@
 import json
 import logging
 import shutil
+import threading
+import time
 from datetime import timedelta
 
 from conftest import artifact, give, report_action, run_turns, turn_answer, until, work_log, worker
 
-from vahtovik import inbox, operations, watchdog, workers
+from vahtovik import inbox, operations, watchdog, windows, workers
 from vahtovik.stages import worker_turn
 from vahtovik.tmux import Tmux
 
@@ -217,3 +219,25 @@ def test_a_long_prompt_goes_to_a_file_and_a_long_message_is_not_typed(project, m
     tmux = Tmux(cfg)  # the window is still open, its agent idle
     assert "queued" in operations.tell(cfg, state, tmux, [row["id"]], "Again. " * 1000)[0]
     assert not worker_turn.can_start(cfg, state, tmux) and len(state.pending_messages(row["id"], 3)) == 1
+
+
+def test_turns_start_one_process_at_a_time(project):
+    """The run and the monitoring queue both start turns: one waits while the other decides and opens windows."""
+    give(project, artifact("a1", "g"))
+    cfg, state, claude = project.load()
+    held = threading.Event()
+
+    def other_process():
+        with windows.starting(cfg):
+            with windows.starting(cfg):  # the one that holds it may take it again
+                held.set()
+                time.sleep(0.5)
+
+    thread = threading.Thread(target=other_process)
+    thread.start()
+    held.wait()
+    project.queue(turn_answer([work_log()]))
+    started = time.monotonic()
+    assert len(worker_turn.run(cfg, state, claude, Tmux(cfg), "run1")) == 1
+    assert time.monotonic() - started >= 0.4
+    thread.join()
