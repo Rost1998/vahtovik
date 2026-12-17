@@ -86,8 +86,11 @@ def models_due(cfg: Config, state: State, tmux: Tmux, roles: list[str] | None = 
 
 
 def _waits(state: State, row) -> bool:
-    """Whether the worker waits for a turn for more than messages: new artifacts, or a due scheduled turn."""
-    return bool(state.pending_artifacts(row["id"], MAX_ATTEMPTS)) or (
+    """Whether the worker waits for a turn for more than messages: new artifacts that its unfinished turn does not
+    have, or a due scheduled turn."""
+    turn = state.latest_turn(row["id"])
+    taken = set(json.loads(turn["artifact_ids"] or "[]")) if turn and not turn["finished_at"] else set()
+    return any(r["id"] not in taken for r in state.pending_artifacts(row["id"], MAX_ATTEMPTS)) or (
         bool(row["scheduled_at"]) and row["scheduled_at"] <= utc_iso() and row["status"] in ("scheduled", "failed"))
 
 

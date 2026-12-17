@@ -44,8 +44,12 @@ def test_window_holds_the_worker_lock_and_runs_skip_the_worker(project, caplog):
     window_id = launch_turn(cfg, state, claude, tmux)
     until(lambda: workers.is_busy(cfg, row) and len(project.calls()) == 1)
     _turns(project)
+    skipped = f"r1/{row['id']}-g: Skipped turn: its session window is open; a later run will start it"
+    assert skipped not in caplog.messages  # the turn in the window works on a1
+    give(project, artifact("a2", "g"))  # a new one comes while it works
+    _turns(project)
     assert len(project.calls()) == 1  # the run did not start a second session
-    assert f"r1/{row['id']}-g: Skipped turn: its session window is open; a later run will start it" in caplog.messages
+    assert skipped in caplog.messages
     tmux.close(window_id)
     until(lambda: not workers.is_busy(cfg, row))
 
