@@ -433,7 +433,7 @@ def _processed(state: State) -> dict[str, int]:
 def _short_status(row) -> str:
     """A worker's status in the status table: "scheduled (waiting for the merge request), in 5h"."""
     status = operations.status_with_reason(row, 60)
-    if row["status"] == "waiting":
+    if row["status"] == "blocked":
         status += f", {plural(len(json.loads(row['questions'] or '[]')), 'question')}"
     if row["status"] == "scheduled" and row["scheduled_at"]:
         status += f", {_left(row['scheduled_at'])}"
@@ -674,7 +674,7 @@ def _status_details(cfg: Config, state: State, roles: list[str], everything: boo
             status += f", check after {human(datetime.fromisoformat(row['check_after']))}" if row["check_after"] else ""
             status += (f", next scheduled turn {human(datetime.fromisoformat(row['scheduled_at']))}"
                        if row["scheduled_at"] else "")
-            questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
+            questions = json.loads(row["questions"] or "[]") if row["status"] == "blocked" else []
             status += f", {plural(len(questions), 'open question')}" if questions else ""
             parent = state.worker(row["parent"]) if row["parent"] else None
             print(f"  worker {workers.name(row)}: {row['title']} | {status} | "
@@ -934,10 +934,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_open)
 
     p = sub.add_parser("turn", help="end your turn with your status (for agents in worker sessions)")
-    p.add_argument("status", choices=["finished", "scheduled", "waiting", "background"],
-                   help="finished: your work is really done; scheduled: you need another turn later, after --after "
-                        "or at --at, or the one you have scheduled; waiting: you need an answer or action; "
-                        "background: you wait for background work you started, which wakes you when it ends")
+    p.add_argument("status", help="finished: your work is really done; scheduled: you need another turn later, after "
+                                  "--after or at --at, or the one you have scheduled; blocked: you need a person's "
+                                  "answer or action; background: you wait for background work you started, which "
+                                  "wakes you when it ends")
     p.add_argument("--importance", choices=worker_status.IMPORTANCE, help="required at the end of an automated turn")
     p.add_argument("--summary", help="the current state in one or two sentences; required at the end of an automated turn")
     p.add_argument("--question", action="append", default=[], help="an open question; repeat for each one")

@@ -237,11 +237,11 @@ def test_each_worker_has_the_workers_it_watches_and_those_that_watch_it(project)
     ids = {key: row["id"] for key, row in made.items()}
     for watcher, watched in (("lead", "b"), ("lead", "a"), ("b", "a"), ("lead", "gone")):
         state.add_watch(ids[watcher], ids[watched])
-    state.set_status(ids["a"], "waiting", "a question")
+    state.set_status(ids["a"], "blocked", "a question")
     state.archive_worker(ids["gone"], "done")  # its watches end with it
     shown = {w.id: w for g in board.Board(cfg).snapshot().groups for w in g.workers}
     link = {key: board.Link(ids[key], workers.name(made[key]), "idle") for key in ids}
-    link["a"] = board.Link(ids["a"], workers.name(made["a"]), "waiting")
+    link["a"] = board.Link(ids["a"], workers.name(made["a"]), "blocked")
     assert (shown[ids["lead"]].watching, shown[ids["lead"]].watched_by) == ((link["b"], link["a"]), ())
     assert (shown[ids["a"]].watching, shown[ids["a"]].watched_by) == ((), (link["lead"], link["b"]))
     assert (shown[ids["b"]].watching, shown[ids["b"]].watched_by) == ((link["a"],), (link["lead"],))
@@ -329,7 +329,7 @@ def test_a_worker_page_has_all_facts_and_artifacts(project):
                        "processed", "a1.json")
     state.add_artifact(asks["id"], "a2", "p1", "src-a", "Second item", None, "poller", "new", "a2.json")
     page = board.Board(cfg).page(asks["id"])
-    assert page.worker.name == workers.name(asks) and page.worker.status == "waiting"
+    assert page.worker.name == workers.name(asks) and page.worker.status == "blocked"
     facts = {f.label: f.text for f in page.facts}
     assert facts["Questions"] == "Which chat?\nWhen?" and facts["Parent"] == f"{workers.name(made['busy'])} (running)"
     assert [a.title for a in page.artifacts] == ["Second item", "First item"]  # the newest first

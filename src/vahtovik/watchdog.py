@@ -26,7 +26,7 @@ from .util import duration, human, last_lines, load_schema, plural, render
 log = logging.getLogger(__name__)
 
 GRACE = timedelta(seconds=10)  # a window of `vahtovik open` is left alone this long, so the person can attach to it
-CLOSABLE = ("finished", "scheduled", "waiting")  # statuses of an agent that is done, once it is idle
+CLOSABLE = ("finished", "scheduled", "blocked")  # statuses of an agent that is done, once it is idle
 WORKING = ("running", "background")  # statuses the AI checks every time, changed or not
 EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 DONE_WHAT = {"press": "Pressed keys", "nudge": "Nudged", "resume": "Resumed", "retry": "Retrying", "failed": "Failed"}
@@ -108,7 +108,7 @@ class Session:
 def sessions_to_check(cfg: Config, state: State, tmux: Tmux, claude: Claude) -> list[Session]:
     """The sessions the AI should check: every working one (`running` or `background`, with a window or
     without one, which means it was interrupted), and every other one that changed since the last check:
-    with an open window, or `finished`, `scheduled` or `waiting` with a window that ended before a check. Not the
+    with an open window, or `finished`, `scheduled` or `blocked` with a window that ended before a check. Not the
     ones a person looks at, nor the ones that wait for a person (`maintenance`) or are failed."""
     open_windows = {w.worker: w for w in tmux.windows()}
     found = []
@@ -181,7 +181,7 @@ def _facts(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Sessi
              + (f": {row['status_reason']}" if row["status_reason"] else "")]
     if row["check_after"]:
         lines.append(f"- Check after: {_ago(row['check_after'])}")
-    questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
+    questions = json.loads(row["questions"] or "[]") if row["status"] == "blocked" else []
     if questions:
         lines.append("- Open questions: " + " / ".join(questions))
     lines.append("- Agent idle (it stopped and waits at its input prompt): " + ("yes" if row["idle"] else "no"))
@@ -354,34 +354,34 @@ def _debug(cfg: Config, state: State, row, action: str, what: str, reason: str) 
 
 def notify(cfg: Config, state: State, tmux: Tmux) -> None:
     """Send a notice about each worker that waits for a person, needs attention, or failed for good, unless a
-    person looks at its window. Repeat it every `notify_every`. A waiting worker reports its questions itself, so
-    its notice is a reminder: the first comes `notify_waiting_after` after it asked, and repeats every
-    `notify_waiting_every`."""
+    person looks at its window. Repeat it every `notify_every`. A blocked worker reports its questions itself, so
+    its notice is a reminder: the first comes `notify_blocked_after` after it asked, and repeats every
+    `notify_blocked_every`."""
     now = datetime.now(timezone.utc)
     watched = {w.worker for w in tmux.windows() if w.clients}
     for row in state.workers():
-        if row["status"] not in ("waiting", "maintenance", "failed") or row["id"] in watched:
+        if row["status"] not in ("blocked", "maintenance", "failed") or row["id"] in watched:
             continue
         if row["role"] not in cfg.roles:
             continue
         if row["status"] == "failed" and worker_turn.retries_left(state, row):
             continue  # a later run retries the turn
-        waiting = row["status"] == "waiting"
+        blocked = row["status"] == "blocked"
         last = row["notified_at"]
-        every = cfg.watchdog.notify_waiting_every if waiting else cfg.watchdog.notify_every
+        every = cfg.watchdog.notify_blocked_every if blocked else cfg.watchdog.notify_every
         if last and (not every or now - datetime.fromisoformat(last) < every):
             continue
-        if waiting and not last and row["status_at"] and (
-                now - datetime.fromisoformat(row["status_at"]) < cfg.watchdog.notify_waiting_after):
+        if blocked and not last and row["status_at"] and (
+                now - datetime.fromisoformat(row["status_at"]) < cfg.watchdog.notify_blocked_after):
             continue
         _send_notice(cfg, state, row)
 
 
 def _send_notice(cfg: Config, state: State, row) -> None:
     name = workers.name(row)
-    if row["status"] == "waiting":
+    if row["status"] == "blocked":
         questions = "\n".join(f"- {q}" for q in json.loads(row["questions"] or "[]"))
-        subject, body = f"Waiting for your answer: {row['title']}", f"{name} waits for your answer:\n{questions}"
+        subject, body = f"Blocked: {row['title']}", f"{name} is blocked and waits for your answer:\n{questions}"
     elif row["status"] == "maintenance":
         subject, body = f"Needs attention: {row['title']}", f"{name} is stuck: {row['status_reason']}"
     else:

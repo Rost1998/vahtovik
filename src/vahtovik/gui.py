@@ -43,10 +43,10 @@ TEXT_SHOWN = 300  # a longer text from a script is cut
 ROWS = [  # the rows of the main page, top to bottom, by the status people see; one in none goes to the third
     ("running · background", ("running", "background")),
     ("scheduled", ("scheduled",)),
-    ("waiting · failed · idle", ("waiting", "maintenance", "failed", "idle")),
+    ("blocked · failed · idle", ("blocked", "maintenance", "failed", "idle")),
     ("finished", ("finished",)),
 ]
-NEEDS_PERSON = ("waiting", "maintenance", "failed")  # first in their row
+NEEDS_PERSON = ("blocked", "maintenance", "failed")  # first in their row
 SUMMARY_PLACEHOLDER = "_Not processed yet._"  # what context.md's Summary says before a worker writes it
 DIGEST_FROM = 400  # a Summary shorter than this shows as it is; a longer one gets a short summary on top
 DIGESTS_AT_ONCE = 2
@@ -95,7 +95,7 @@ border-bottom:1px solid var(--line)}
 .foot{margin-top:auto;padding-top:.4rem;display:flex;justify-content:space-between;gap:.5rem;font-size:.8rem}
 .role{color:var(--dim)}
 .st{font-weight:600;white-space:nowrap}
-.s-running{color:#2f6fde}.s-background{color:#8e44c9}.s-waiting{color:#c98a00}
+.s-running{color:#2f6fde}.s-background{color:#8e44c9}.s-blocked{color:#c98a00}
 .s-failed,.s-maintenance{color:#d93025}.s-finished{color:#2e9d4f}.s-idle,.s-scheduled,.s-archived{color:var(--dim)}
 details{margin-top:1.5rem}
 summary{cursor:pointer}

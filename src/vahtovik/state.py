@@ -12,12 +12,15 @@ from pathlib import Path
 from .config import ConfigError
 from .util import utc_iso
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 # What brings the rows of an older database up to date: the version it brings them to, and its statements. They run
 # once, in one transaction, at the first start of a newer vahtovik (State._update_rows).
 ROW_UPDATES = {
     "3": [  # `idle` became a variant of `finished` (statuses.py)
         "UPDATE workers SET status = 'finished', variant = 'idle' WHERE status = 'idle'",
+    ],
+    "4": [  # `waiting` is called `blocked`
+        "UPDATE workers SET status = 'blocked' WHERE status = 'waiting'",
     ],
 }
 SCHEMA = """

@@ -21,7 +21,7 @@ def _hours_ago(hours: float) -> str:
 
 
 def _workers(cfg, state) -> dict:
-    """A worker in each status, by key: busy (running), bg (background), later (scheduled), asks (waiting, spawned
+    """A worker in each status, by key: busy (running), bg (background), later (scheduled), asks (blocked, spawned
     by busy), lazy (idle), fresh (finished an hour ago), and old (finished two days ago, spawned by a poller, with
     HTML in its title). Returns their rows."""
     made = {}
@@ -37,7 +37,7 @@ def _workers(cfg, state) -> dict:
     state.set_status(ids["bg"], "background", "waits for the test run")
     state.set_status(ids["later"], "scheduled", "waits for the release")
     state.set_schedule(ids["later"], utc_iso(datetime.now(timezone.utc) + timedelta(hours=1)), "check the release")
-    state.set_status(ids["asks"], "waiting", "waiting for a person's answer", questions=["Which chat?", "When?"])
+    state.set_status(ids["asks"], "blocked", "waiting for a person's answer", questions=["Which chat?", "When?"])
     for key, hours in (("fresh", 1), ("old", 48)):
         state.set_status(ids[key], "finished")
         state.execute("UPDATE workers SET status_at = ? WHERE id = ?", _hours_ago(hours), ids[key])
@@ -67,10 +67,10 @@ def test_the_main_page_shows_a_card_per_worker_in_rows_by_status(project):
     made = _workers(cfg, state)
     page = _read(cfg, gui.page)
     rows = _sections(page)
-    assert list(rows) == ["running · background", "scheduled", "waiting · failed · idle", "finished", "old"]
+    assert list(rows) == ["running · background", "scheduled", "blocked · failed · idle", "finished", "old"]
     assert "Busy one" in rows["running · background"] and "Background one" in rows["running · background"]
     assert "Later one" in rows["scheduled"]
-    assert rows["waiting · failed · idle"].index("Asks one") < rows["waiting · failed · idle"].index("Lazy one")
+    assert rows["blocked · failed · idle"].index("Asks one") < rows["blocked · failed · idle"].index("Lazy one")
     assert "Fresh one" in rows["finished"] and "Old" not in rows["finished"]
     busy = made["busy"]["id"]
     assert (f'<a class="card" href="/worker/{busy}"><div class="title clamp">Busy one</div>'
@@ -87,7 +87,7 @@ def test_the_main_page_shows_a_card_per_worker_in_rows_by_status(project):
 def test_a_row_without_workers_is_left_out(project):
     cfg, state, _claude = project.load()
     workers.create(cfg, state, "r1", "lazy", "Lazy one", "person")
-    assert list(_sections(_read(cfg, gui.page))) == ["waiting · failed · idle", "old"]
+    assert list(_sections(_read(cfg, gui.page))) == ["blocked · failed · idle", "old"]
     state.execute("DELETE FROM workers")
     assert '<p class="muted">No workers.</p>' in _read(cfg, gui.page)
 
@@ -104,7 +104,7 @@ def test_the_worker_page_shows_all_about_the_worker(project):
     context_file.replace_section(workers.context_md(cfg, asks), "Summary", "The line is at 0.13.4.\n")
     page = _read(cfg, gui.worker_page, asks["id"])
     assert '<a href="/">← all workers</a>' in page
-    assert '<h1>Asks one</h1><span><span class="role">[r1]</span> <span class="st s-waiting">waiting</span>' in page
+    assert '<h1>Asks one</h1><span><span class="role">[r1]</span> <span class="st s-blocked">blocked</span>' in page
     assert "<dt>Questions</dt><dd>Which chat?<br>When?</dd>" in page
     assert (f'<dt>Parent</dt><dd><a href="/worker/{busy["id"]}">{workers.name(busy)}</a> (running)</dd>') in page
     assert f"<dt>Watched by</dt><dd><a href=\"/worker/{busy['id']}\">" in page

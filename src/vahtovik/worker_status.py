@@ -4,7 +4,7 @@
     running      the agent is working: a turn started, or a person or a message reached it
     finished     the agent's work is really done: it gets a turn again only for new artifacts or messages
     scheduled    the agent is done for now: it gets a turn at a set time, even without new artifacts
-    waiting      the agent needs a person's answer; the questions are in context.md, Open questions
+    blocked      the agent needs a person's answer or action; the questions are in context.md, Open questions
     background   the agent waits for its own background work, which wakes it when it ends
     maintenance  the session is stuck and needs a person
     failed       the session stopped without a status
@@ -28,12 +28,14 @@ log = logging.getLogger(__name__)
 IMPORTANCE = ("low", "medium", "high", "critical")
 MAX_STOP_BLOCKS = 3
 COMMAND = ('`vahtovik turn finished` if your work is really done, or `vahtovik turn scheduled --after 6h --reason '
-           '"<what you wait for>"` (or `--at 08:00`) if you need another turn later, or `vahtovik turn waiting '
+           '"<what you wait for>"` (or `--at 08:00`) if you need another turn later, or `vahtovik turn blocked '
            '--question "..."` if you need a '
-           "person's answer (add `--importance` and `--summary` at the end of an automated turn), or "
+           "person's answer or action (add `--importance` and `--summary` at the end of an automated turn), or "
            '`vahtovik turn background --reason "..."` if you wait for background work you started')
-DONE = ("finished", "scheduled", "waiting")  # statuses of an agent that says it is done
-WAITING_REASON = "waiting for a person's answer"  # the reason of a `waiting` worker that gave none
+REPORTED = ("finished", "scheduled", "blocked", "background")  # the statuses an agent reports with `vahtovik turn`
+DONE = ("finished", "scheduled", "blocked")  # statuses of an agent that says it is done
+BLOCKED_REASON = "waiting for a person's answer"  # the reason of a `blocked` worker that gave none
+RENAMED = {"waiting": "blocked"}  # old names that `vahtovik turn` still takes, for sessions that started before
 DONE_TASKS = ("completed", "failed", "killed", "stopped", "cancelled", "canceled", "done", "error")
 
 
@@ -84,16 +86,19 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
 
     `reason` says in a few words what the worker waits for; every place that shows the status shows it
     (operations.status_text)."""
+    given, status = status, RENAMED.get(status, status)
+    if status not in REPORTED:
+        raise StatusError(f"unknown status {given!r}; give {', '.join(REPORTED[:-1])} or {REPORTED[-1]}")
     questions = [q for q in (questions or []) if q.strip()]
     reason = " ".join((reason or "").split()) or None
     if status != "scheduled" and (after is not None or at is not None):
         raise StatusError("--after and --at are for `vahtovik turn scheduled`")
     if status == "background":
         return _declare_background(state, row, reason, check_after, questions)
-    if status == "waiting" and not questions:
-        raise StatusError('waiting needs at least one --question "..."')
+    if status == "blocked" and not questions:
+        raise StatusError('blocked needs at least one --question "..."')
     if status in ("finished", "scheduled") and questions:
-        raise StatusError(f"{status} takes no questions; use `vahtovik turn waiting` when you need an answer")
+        raise StatusError(f"{status} takes no questions; use `vahtovik turn blocked` when you need an answer")
     schedule = _schedule(row, after, at, reason) if status == "scheduled" else None
     context = workers.context_md(cfg, row)
     turn = state.turn(turn_id) if turn_id else None
@@ -107,13 +112,13 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
     context_file.replace_section(context, "Open questions", context_file.questions_text(questions), after="Summary")
     # A run starts turns by the status and the new artifacts: it must not see the one without the other.
     with state.transaction():
-        why = schedule[1] if schedule else reason or (WAITING_REASON if status == "waiting" else None)
+        why = schedule[1] if schedule else reason or (BLOCKED_REASON if status == "blocked" else None)
         state.set_status(row["id"], status, why, questions=questions)
         if status == "finished":  # the work is really done
             state.set_schedule(row["id"], None)
         elif status == "scheduled":
             state.set_schedule(row["id"], *schedule)
-        # a waiting worker keeps its scheduled turn for after the answer
+        # a blocked worker keeps its scheduled turn for after the answer
         if summary:
             state.set_summary(row["id"], summary.strip())
         if ends_turn:
@@ -127,6 +132,8 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
     what += f", importance {importance}" if importance else ""
     log.info("%s: Status %s%s", workers.label(row), what, f": {summary[:150]}" if summary else "")
     notify_watchers(state, state.worker(row["id"]), status, summary, questions)
+    if given != status:
+        what += f". `{given}` is called `{status}` now: use `vahtovik turn {status}` from now on"
     return f"recorded: status {what}"
 
 
@@ -152,7 +159,7 @@ def _declare_background(state: State, row, reason: str | None, check_after: time
     if not (reason or "").strip():
         raise StatusError('background needs --reason "<what you wait for>"')
     if questions:
-        raise StatusError("background takes no questions; use `vahtovik turn waiting` when you need an answer")
+        raise StatusError("background takes no questions; use `vahtovik turn blocked` when you need an answer")
     deadline = utc_iso(datetime.now(timezone.utc) + check_after) if check_after else None
     state.set_status(row["id"], "background", reason.strip(), check_after=deadline)
     after = f", check after {duration(check_after.total_seconds())}" if check_after else ""
@@ -164,7 +171,7 @@ def _declare_background(state: State, row, reason: str | None, check_after: time
 def notify_watchers(state: State, row, status: str, summary: str | None = None, questions: list[str] = (),
                     reason: str | None = None) -> None:
     """Tell the workers that watch this one (`vahtovik worker watch`) that it stopped working: it ended a turn as
-    finished, scheduled or waiting, it needs a person (maintenance), or it failed for good. The message goes into
+    finished, scheduled or blocked, it needs a person (maintenance), or it failed for good. The message goes into
     each watcher's inbox, so each watcher gets a turn for it."""
     watchers = state.watchers(row["id"])
     if not watchers:
@@ -204,7 +211,7 @@ def on_stop(state: State, worker_id: str, hook_data: dict | None = None, turn_id
     """The agent wants to stop. Returns the hook answer that blocks it, or None to let it stop.
 
     Claude Code says in `hook_data` what background work it still runs for the agent. A `finished`, `scheduled` or
-    `waiting` agent with such work becomes `background`, and the turn it just ended is open again; a `background`
+    `blocked` agent with such work becomes `background`, and the turn it just ended is open again; a `background`
     agent without any is told that nothing will wake it."""
     row = state.worker(worker_id)
     if row is None:

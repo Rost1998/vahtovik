@@ -116,8 +116,8 @@ def test_every_watcher_hears_each_time_the_watched_worker_stops_working(project)
     def heard(row) -> list[str]:
         return [m["text"] for m in state.pending_messages(row["id"], 3)]
 
-    worker_status.declare(cfg, state, c, "waiting", questions=["Which version?"])
-    assert "is waiting now" in heard(a)[0] and "Its questions: Which version?" in heard(a)[0]
+    worker_status.declare(cfg, state, c, "blocked", questions=["Which version?"])
+    assert "is blocked now" in heard(a)[0] and "Its questions: Which version?" in heard(a)[0]
     assert heard(b) == heard(a)
     worker_status.declare(cfg, state, state.worker(c["id"]), "scheduled", after=timedelta(hours=1), reason="look again")
     assert "is scheduled now" in heard(a)[1] and ": look again" in heard(a)[1] and "Its next turn: 20" in heard(a)[1]

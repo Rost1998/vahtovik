@@ -10,7 +10,7 @@ plain values. The app calls it in a thread of its own every few seconds. Each wo
   more then, if the first one was written before;
 - what it is doing now. Of a running or background worker an AI session writes it from the end of its
   conversation file, again every NOW_AGAIN while the file changes; until then it is the conversation's last step.
-  Of the others it is what vahtovik keeps about their status: the reason and questions of a waiting worker, the
+  Of the others it is what vahtovik keeps about their status: the reason and questions of a blocked worker, the
   watchdog's reason or the error of one in maintenance or failed, what a scheduled one waits for, the last turn's
   summary of a finished one, the task of an idle one.
 
@@ -40,7 +40,7 @@ from .tmux import Tmux
 from .util import human, render, utc_iso
 
 GROUPS = [  # the groups of the list, top to bottom, by the status people see; one in none goes to the first
-    ("needs a person", ("waiting", "maintenance", "failed")),
+    ("needs a person", ("blocked", "maintenance", "failed")),
     ("running · background", ("running", "background", "idle")),
     ("scheduled", ("scheduled",)),
     ("finished", ("finished",)),
@@ -618,9 +618,9 @@ def doing_text(state: State, row) -> str:
     status, reason = row["status"], " ".join((row["status_reason"] or "").split())
     if statuses.shown(row) == "idle":
         return operations.doing(state, row)
-    if status == "waiting":
+    if status == "blocked":
         questions = [" ".join(q.split()) for q in json.loads(row["questions"] or "[]")]
-        return (reason or worker_status.WAITING_REASON) + (": " + " · ".join(questions) if questions else "")
+        return (reason or worker_status.BLOCKED_REASON) + (": " + " · ".join(questions) if questions else "")
     if status == "maintenance":
         return reason or "needs a person"
     if status == "failed":

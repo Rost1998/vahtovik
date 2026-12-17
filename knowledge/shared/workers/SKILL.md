@@ -36,7 +36,7 @@ Your working folder is the folder the session starts in:
 
 `context.md` is the permanent record of your work. It has four sections:
 - **Summary**: yours. Rewrite it so it always describes the current state.
-- **Open questions**: vahtovik's. The questions from your last `vahtovik turn waiting`. Do not edit it.
+- **Open questions**: vahtovik's. The questions from your last `vahtovik turn blocked`. Do not edit it.
 - **Artifacts**: vahtovik's. One row per artifact. Do not edit it.
 - **Work log**: yours. Add one entry for each automated turn and for each piece of work with a person. Never delete entries. Head each entry `### YYYY-MM-DD HH:MM · run <run id>` for automated turns, or `### YYYY-MM-DD HH:MM · interactive` for work with a person, and for a message that reaches you outside a turn: such a message gives its time in brackets. Note each report you sent, and whether it was delivered.
 
@@ -46,10 +46,10 @@ Whenever you finish working, at the end of an automated turn and after each repl
 
 - `vahtovik turn finished [--reason "<how it ended>"]`: your work is really done. It cancels your scheduled turn, if you have one. You get a turn again only when new artifacts or messages come.
 - `vahtovik turn scheduled --after <6h, 1d, ...> --reason "<what you wait for>"`, or `--at <HH:MM>` (its next occurrence, local time) or `--at "<YYYY-MM-DD HH:MM>"` instead of `--after`: you need nothing from a person now, but you need another turn later, even without new artifacts, for example to see whether something announced has happened. `--reason` is required here; your scheduled turn starts with it. A plain `vahtovik turn scheduled`, without `--after` and `--at`, keeps the turn and the reason you have scheduled already, as after a reply to a person while you wait for your check. `CLAUDE.md` and your prompts show your scheduled turn.
-- `vahtovik turn waiting --question "<question>" [--question "<question>" ...] [--reason "<what you wait for>"]`: you need a person's answer or action to go on. List every question that is still open, including earlier ones; they replace the Open questions in `context.md`. Put the questions in your report too, if your role reports, so the person sees them. A scheduled turn stays for after the answer.
+- `vahtovik turn blocked --question "<question>" [--question "<question>" ...] [--reason "<what you wait for>"]`: you need a person's answer or action to go on. List every question that is still open, including earlier ones; they replace the Open questions in `context.md`. Put the questions in your report too, if your role reports, so the person sees them. A scheduled turn stays for after the answer.
 - `vahtovik turn background --reason "<what you wait for>" [--check-after 30m]`: you started background work (a background command, a background agent or a scheduled prompt) and go on when it ends. Stop after this command. Claude Code wakes you when the work ends; then finish and end as usual. `--check-after` tells the watchdog when to look at you if you still wait.
 
-Use `finished`, `scheduled` or `waiting` only when nothing you started still runs. vahtovik asks Claude Code about your background work when you stop, and treats such an end as `background`.
+Use `finished`, `scheduled` or `blocked` only when nothing you started still runs. vahtovik asks Claude Code about your background work when you stop, and treats such an end as `background`.
 
 At the end of an automated turn, also give `--importance <low|medium|high|critical>` and `--summary "<the current state in one or two sentences>"`, and write your Work log entry first. Other workers see your summary in `vahtovik worker list`. The command checks all this; if it prints an error, fix what it says and run it again. vahtovik does not let you stop before you run it.
 
@@ -72,7 +72,7 @@ Three rules hold for every worker, so each of you knows what to expect of the ot
 
 **1. Check on a worker yourself: never rely on a message from it.** While you wait for another worker's work, your own work is not done. End your turn with `vahtovik turn scheduled --after <your estimate> --reason "check on <worker>"`, not with `finished`. Estimate the time yourself, from its task and from what `vahtovik worker show <worker>` and its `context.md` say about its progress: as long as its work should still take, and no longer, so that you do not sleep while it is done already. In that turn, look at it with `vahtovik worker show <worker>` and read its `context.md`. If it is not done yet, estimate again and schedule again. If its result does not satisfy you, tell it what to do further with `vahtovik tell`, and wait for it the same way.
 
-**2. Watch a worker to hear of it sooner.** `vahtovik worker watch <worker> [<worker> ...]` makes you watch a worker, and `vahtovik worker spawn --watch` makes you watch the worker you spawn. From then on vahtovik tells you, and every other worker that watches it, each time it stops working: it ends a turn as `finished`, `scheduled` or `waiting`, it needs a person (`maintenance`), or it fails for good. The notice comes as a message from that worker, with its status and its summary, and gives you a turn.
+**2. Watch a worker to hear of it sooner.** `vahtovik worker watch <worker> [<worker> ...]` makes you watch a worker, and `vahtovik worker spawn --watch` makes you watch the worker you spawn. From then on vahtovik tells you, and every other worker that watches it, each time it stops working: it ends a turn as `finished`, `scheduled` or `blocked`, it needs a person (`maintenance`), or it fails for good. The notice comes as a message from that worker, with its status and its summary, and gives you a turn.
 - The command prints the worker's status as it is now. Look at it: the worker may have stopped before you began to watch.
 - A notice only comes sooner than your scheduled check. It does not replace the check of rule 1: keep your scheduled turn.
 - A watch lasts until you run `vahtovik worker unwatch <worker>`, or until one of you two is archived. Each notice costs you a turn, so unwatch a worker once you need nothing more from it.

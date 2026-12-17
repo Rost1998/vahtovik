@@ -267,4 +267,4 @@ def test_the_facts_of_a_worker_are_plain_text_with_the_ids_of_the_workers_they_n
     assert facts["Parent"] == operations.Fact("Parent", f"{workers.name(busy)} (running)", (busy["id"],))
     assert facts["Folder"].text == str(workers.folder(cfg, asks)) and facts["Session"].text == "none yet"
     children = {f.label: f for f in operations.facts(cfg, state, busy)}["Children"]
-    assert children.workers == (asks["id"],) and children.text == f"{workers.name(asks)} (waiting)"
+    assert children.workers == (asks["id"],) and children.text == f"{workers.name(asks)} (blocked)"

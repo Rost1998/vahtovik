@@ -56,7 +56,7 @@ LIST_ACTIONS = {"accounts", "old", "choose", "clear_filter", "search", "search_n
 MATCH, CURRENT_MATCH = "#000000 on #e3c14d", "bold #000000 on #f0883e"  # yellow, and orange for the current one
 ERROR = "bold #e5534b"
 HEALTH_COLOURS = {board.WELL: "#3fb950", board.LATE: "#d9a21b", board.DOWN: "#e5534b"}  # green, orange, red
-STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "waiting": "bold #d9a21b",
+STATUS_STYLES = {"running": "bold #4f8ff7", "background": "bold #a66bd9", "blocked": "bold #d9a21b",
                  "maintenance": "bold #e5534b", "failed": "bold #e5534b", "finished": "bold #3fb950"}
 
 
@@ -280,7 +280,7 @@ def filtered(groups: tuple[board.Group, ...], chosen: Filter) -> tuple[board.Gro
 
 
 def filter_text(kind: str, chosen: frozenset[str]) -> str:
-    """A part of the filter line, such as "roles: all ▾" or "statuses: running, waiting ▾"."""
+    """A part of the filter line, such as "roles: all ▾" or "statuses: running, blocked ▾"."""
     names = ", ".join(sorted(chosen, key=lambda name: (STATUSES.index(name) if name in STATUSES else 0, name)))
     if len(names) > FILTER_SHOWN:
         names = names[:FILTER_SHOWN - 1] + "…"

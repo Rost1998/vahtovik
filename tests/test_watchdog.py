@@ -188,13 +188,13 @@ def test_done_window_closes_only_after_the_check_says_none(project, caplog):
     assert len(_watchdog_calls(project)) == 2  # the close itself is no change to check
 
 
-@pytest.mark.parametrize("status", ["finished", "waiting"])
+@pytest.mark.parametrize("status", ["finished", "blocked"])
 def test_done_session_whose_window_ended_before_a_check_is_checked_once(project, caplog, status):
     caplog.set_level(logging.INFO, logger="vahtovik")
     cfg, state, claude, tmux, row = _setup(project)
     _done_turn(project, cfg, state, claude, tmux, row)
-    if status == "waiting":
-        state.set_status(row["id"], "waiting", None, ["Which build?"])
+    if status == "blocked":
+        state.set_status(row["id"], "blocked", None, ["Which build?"])
     _close(cfg, tmux, row)
     time.sleep(1.1)  # times are kept to the second: the check comes in a later second than the agent's stop
     project.queue(_answer(row, "none", "It reported and stopped."))

@@ -170,9 +170,9 @@ def status_with_reason(row, limit: int | None = None) -> str:
 
 def status_text(row, limit: int | None = None) -> str:
     """A worker's status for people: "scheduled (waiting for the merge request), next turn 2026-11-24 18:00",
-    "waiting (waiting for a person's answer), 2 questions", "failed (...)"."""
+    "blocked (waiting for a person's answer), 2 questions", "failed (...)"."""
     text = status_with_reason(row, limit)
-    if row["status"] == "waiting":
+    if row["status"] == "blocked":
         text += f", {plural(len(json.loads(row['questions'] or '[]')), 'question')}"
     if row["scheduled_at"]:
         text += f", next turn {_ago(row['scheduled_at'])}"
@@ -212,7 +212,7 @@ def facts(cfg: Config, state: State, row) -> list[Fact]:
                                       f"{row['archive_reason']}"))
     if row["merged_into"]:
         found.append(_workers_fact(state, "Merged into", [row["merged_into"]]))
-    questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
+    questions = json.loads(row["questions"] or "[]") if row["status"] == "blocked" else []
     if questions:
         found.append(Fact("Questions", "\n".join(questions)))
     if row["scheduled_at"]:
@@ -313,7 +313,7 @@ def show(cfg: Config, state: State, ref: str) -> list[str]:
         f"  role: {row['role']}; key: {row['key']}; id: {row['id']}",
         f"  status: {status_text(row)}",
     ]
-    questions = json.loads(row["questions"] or "[]") if row["status"] == "waiting" else []
+    questions = json.loads(row["questions"] or "[]") if row["status"] == "blocked" else []
     lines += [f"  open question: {q}" for q in questions]
     if row["scheduled_at"]:
         lines.append(f"  scheduled turn: {_ago(row['scheduled_at'])}: {row['scheduled_reason']}")

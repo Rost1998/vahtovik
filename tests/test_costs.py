@@ -45,7 +45,7 @@ def test_status_shows_the_cost_of_each_worker_its_role_and_all(project, capsys):
     _conversation(claude, "s3")
     state.execute("INSERT INTO artifacts (worker, id, status) VALUES "
                   "('aaaaaa', 'a1', 'processed'), ('aaaaaa', 'a2', 'new')")
-    state.set_status("bbbbbb", "waiting", questions=["Why?", "When?"])
+    state.set_status("bbbbbb", "blocked", questions=["Why?", "When?"])
     state.execute("UPDATE workers SET updated_at = '2026-10-29T10:00:00+00:00' WHERE key = 'g'")
     state.execute("UPDATE workers SET updated_at = '2026-10-29T11:00:00+00:00' WHERE key = 'h'")  # latest first
     state.execute("INSERT INTO sessions (stage, scope, started_at, cost_usd) VALUES "
@@ -61,7 +61,7 @@ def test_status_shows_the_cost_of_each_worker_its_role_and_all(project, capsys):
         "",
         "role | workers  | status                 | parent | artifacts | 24 hours | 30 days",
         "-----+----------+------------------------+--------+-----------+----------+--------",
-        "r1   | bbbbbb-h | waiting, 2 questions   | aaaaaa |         0 |    $0.00 |   $0.00",
+        "r1   | bbbbbb-h | blocked, 2 questions   | aaaaaa |         0 |    $0.00 |   $0.00",
         "     | aaaaaa-g | idle                   |        |         1 |    $2.25 |   $2.75",
         "     | total    |                        |        |         1 |    $2.25 |   $2.75",
         "-----+----------+------------------------+--------+-----------+----------+--------",
@@ -96,10 +96,10 @@ def test_status_shows_the_cost_of_each_worker_its_role_and_all(project, capsys):
 
 def test_status_leaves_out_workers_that_finished_long_ago_unless_all(project, capsys):
     _cfg, state, _claude = project.load()
-    for worker_id, key, status, hours in (("aaaaaa", "busy", "waiting", 72), ("bbbbbb", "fresh", "finished", 1),
+    for worker_id, key, status, hours in (("aaaaaa", "busy", "blocked", 72), ("bbbbbb", "fresh", "finished", 1),
                                           ("cccccc", "old", "finished", 48)):
         _worker(state, worker_id, key)
-        state.set_status(worker_id, status, questions=["Why?"] if status == "waiting" else None)
+        state.set_status(worker_id, status, questions=["Why?"] if status == "blocked" else None)
         state.execute("UPDATE workers SET status_at = ? WHERE id = ?",
                       utc_iso(datetime.now(timezone.utc) - timedelta(hours=hours)), worker_id)
     state.execute("INSERT INTO artifacts (worker, id, status) VALUES ('cccccc', 'a1', 'processed')")

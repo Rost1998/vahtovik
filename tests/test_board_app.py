@@ -274,11 +274,11 @@ def test_the_filter_line_shows_only_the_roles_and_statuses_chosen(project, monke
             await pilot.press("escape")
             assert not app.query_one("#chooser").has_class("shown") and app.focused.id == "filter-roles"
             await pilot.press("s")
-            box.highlighted = board_app.STATUSES.index("waiting")
+            box.highlighted = board_app.STATUSES.index("blocked")
             await pilot.press("enter")  # Enter ticks too: no r2 worker waits
             await _until(pilot, lambda: not app.list.ids())
             assert app.list.rows[-1].note == "No workers match the filter. x clears it."
-            assert line(app) == "show roles: r2 ▾ statuses: waiting ▾ × clear 0 of 8 workers"
+            assert line(app) == "show roles: r2 ▾ statuses: blocked ▾ × clear 0 of 8 workers"
             await pilot.press("x")
             await _until(pilot, lambda: len(app.list.ids()) == 7)  # the old finished one stays folded
             assert line(app) == "show roles: all ▾ statuses: all ▾ 8 of 8 workers"

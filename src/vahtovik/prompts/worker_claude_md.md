@@ -62,9 +62,9 @@ Whenever you finish working, at the end of an automated turn and after each repl
 
 - `vahtovik turn finished`: your work is really done. It cancels your scheduled turn. You get a turn again only for new artifacts or messages;
 - `vahtovik turn scheduled --after <6h, 1d, ...> --reason "<what you wait for>"`, or `--at <HH:MM, or YYYY-MM-DD HH:MM>`: you need another turn later, even without new artifacts. People see the reason next to your status, so say in a few words what you wait for. A plain `vahtovik turn scheduled` keeps the turn you have scheduled;
-- `vahtovik turn waiting --question "<question>" [--question ...] [--reason "<what you wait for>"]`: you need a person's answer or action to go on. List every question that is still open;
+- `vahtovik turn blocked --question "<question>" [--question ...] [--reason "<what you wait for>"]`: you need a person's answer or action to go on. List every question that is still open;
 - `vahtovik turn background --reason "<what you wait for>" [--check-after 30m]`: you wait for background work you started (a background command, a background agent or a scheduled prompt). Claude Code wakes you when it ends; then finish and end with one of the commands above.
 
-Use `finished`, `scheduled` or `waiting` only when nothing you started still runs. At the end of an automated turn, add `--importance <low|medium|high|critical> --summary "<the current state>"`, and write your Work log entry first. vahtovik does not let you stop before you run the command.
+Use `finished`, `scheduled` or `blocked` only when nothing you started still runs. At the end of an automated turn, add `--importance <low|medium|high|critical> --summary "<the current state>"`, and write your Work log entry first. vahtovik does not let you stop before you run the command.
 
 vahtovik's journal of events (runs, turns, workers) is `$journal`. `vahtovik log $name` shows the lines about you.

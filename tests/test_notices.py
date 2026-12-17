@@ -10,9 +10,9 @@ from vahtovik.tmux import Tmux, Window
 from vahtovik.util import utc_iso
 
 
-def _setup(project, notices=("log",), notify_every="6h", **waiting):
-    """`waiting`: notify_waiting_after and notify_waiting_every; by default a waiting worker's notice comes at once."""
-    settings = {"notify_every": notify_every, "notify_waiting_after": 0, **waiting}
+def _setup(project, notices=("log",), notify_every="6h", **blocked):
+    """`blocked`: notify_blocked_after and notify_blocked_every; by default a blocked worker's notice comes at once."""
+    settings = {"notify_every": notify_every, "notify_blocked_after": 0, **blocked}
     project.config(lambda data: data.update(notices=list(notices), watchdog=settings))
     cfg, state = give(project, artifact("a1", "g"))
     return cfg, state, Tmux(cfg), state.active_worker("r1", "g")
@@ -32,13 +32,13 @@ def _age(state, column, hours):
     state.execute(f"UPDATE workers SET {column} = ?", utc_iso(datetime.now(timezone.utc) - timedelta(hours=hours)))
 
 
-def test_waiting_gets_a_notice_with_the_questions_a_day_later_that_repeats(project):
+def test_blocked_gets_a_notice_with_the_questions_a_day_later_that_repeats(project):
     """The worker reports its questions itself, so the watchdog's notice is a reminder."""
     project.config(lambda data: data.update(notices=["log"], watchdog={"notify_every": "6h"}))  # the default times
     cfg, state = give(project, artifact("a1", "g"))
     tmux, row = Tmux(cfg), state.active_worker("r1", "g")
     name = f"{row['id']}-g"
-    _turn(project, turn_answer([work_log()], status="waiting", questions=("Upgrade <now>?", "Who pays?")))
+    _turn(project, turn_answer([work_log()], status="blocked", questions=("Upgrade <now>?", "Who pays?")))
     watchdog.tick(cfg, state, tmux)
     _age(state, "status_at", 23)
     watchdog.tick(cfg, state, tmux)
@@ -46,22 +46,22 @@ def test_waiting_gets_a_notice_with_the_questions_a_day_later_that_repeats(proje
     _age(state, "status_at", 25)
     watchdog.tick(cfg, state, tmux)
     notice, = _notices(state)
-    assert notice["status"] == "sent" and notice["subject"] == "WATCHDOG: Waiting for your answer: G"
-    assert notice["body"] == (f"{name} waits for your answer:\n- Upgrade <now>?\n- Who pays?\n\n"
+    assert notice["status"] == "sent" and notice["subject"] == "WATCHDOG: Blocked: G"
+    assert notice["body"] == (f"{name} is blocked and waits for your answer:\n- Upgrade <now>?\n- Who pays?\n\n"
                               f"Open its session: vahtovik open {name}")
-    assert notice["about"] == row["id"] and "WATCHDOG: Waiting for your answer: G" in (
+    assert notice["about"] == row["id"] and "WATCHDOG: Blocked: G" in (
         cfg.root / "data/outbox.md").read_text()
     _age(state, "notified_at", 23)  # notify_every, 6 hours, is for maintenance and failed workers
     watchdog.tick(cfg, state, tmux)
-    assert len(_notices(state)) == 1  # not again before notify_waiting_every
+    assert len(_notices(state)) == 1  # not again before notify_blocked_every
     _age(state, "notified_at", 25)
     watchdog.tick(cfg, state, tmux)
     assert len(_notices(state)) == 2
 
 
-def test_waiting_notice_times_can_be_changed(project):
-    cfg, state, tmux, _row = _setup(project, notify_waiting_after="2h", notify_waiting_every="3h")
-    _turn(project, turn_answer([work_log()], status="waiting", questions=("Why?",)))
+def test_blocked_notice_times_can_be_changed(project):
+    cfg, state, tmux, _row = _setup(project, notify_blocked_after="2h", notify_blocked_every="3h")
+    _turn(project, turn_answer([work_log()], status="blocked", questions=("Why?",)))
     for column, hours, count in (("status_at", 1, 0), ("status_at", 3, 1), ("notified_at", 2, 1), ("notified_at", 4, 2)):
         _age(state, column, hours)
         watchdog.tick(cfg, state, tmux)
@@ -69,19 +69,19 @@ def test_waiting_notice_times_can_be_changed(project):
 
 
 def test_a_new_question_starts_the_wait_for_the_notice_again(project):
-    cfg, state, tmux, row = _setup(project, notify_waiting_after="24h")
-    _turn(project, turn_answer([work_log()], status="waiting", questions=("Why?",)))
+    cfg, state, tmux, row = _setup(project, notify_blocked_after="24h")
+    _turn(project, turn_answer([work_log()], status="blocked", questions=("Why?",)))
     _age(state, "status_at", 25)
     watchdog.tick(cfg, state, tmux)
     assert len(_notices(state)) == 1
-    state.set_status(row["id"], "waiting", None, ["And when?"])  # it asked again, and reported that itself
+    state.set_status(row["id"], "blocked", None, ["And when?"])  # it asked again, and reported that itself
     watchdog.tick(cfg, state, tmux)
     assert len(_notices(state)) == 1
 
 
-@pytest.mark.parametrize("status", ["waiting", "maintenance"])
+@pytest.mark.parametrize("status", ["blocked", "maintenance"])
 def test_notices_do_not_repeat_when_their_interval_is_zero(project, status):
-    cfg, state, tmux, row = _setup(project, notify_every=0, notify_waiting_every=0)
+    cfg, state, tmux, row = _setup(project, notify_every=0, notify_blocked_every=0)
     state.set_status(row["id"], status, "Stuck.", ["Why?"])
     watchdog.tick(cfg, state, tmux)
     _age(state, "notified_at", 100)
@@ -91,7 +91,7 @@ def test_notices_do_not_repeat_when_their_interval_is_zero(project, status):
 
 def test_no_notice_while_a_person_looks_at_the_window(project, monkeypatch):
     cfg, state, tmux, row = _setup(project)
-    _turn(project, turn_answer([work_log()], status="waiting", questions=("Why?",)))
+    _turn(project, turn_answer([work_log()], status="blocked", questions=("Why?",)))
     monkeypatch.setattr(Tmux, "windows", lambda self: [Window("@9", row["id"], 1)])
     watchdog.notify(cfg, state, tmux)
     assert _notices(state) == []
@@ -138,13 +138,13 @@ def test_a_notice_names_its_worker_to_the_send_script(project, monkeypatch):
     (skill / "SKILL.md").write_text("---\nname: threads\ndescription: a thread per worker\n---\nAny text.\n")
     project.config(lambda data: data["channels"].update(threads={"skill": "threads"}))
     cfg, state, tmux, row = _setup(project, notices=("threads",))
-    _turn(project, turn_answer([work_log()], status="waiting", questions=("Why?",)))
+    _turn(project, turn_answer([work_log()], status="blocked", questions=("Why?",)))
     monkeypatch.setenv("VAHTOVIK_ABOUT", "from-the-environment")  # never passed on
     watchdog.tick(cfg, state, tmux)
     delivery.notice(cfg, state, "threads", "Claude usage", "The 5-hour limit is at 91%.")
     delivery.reply(cfg, state, "threads", "", "An answer.", reply_to="m1")
     assert seen.read_text().splitlines() == [
-        f"WATCHDOG: Waiting for your answer: G|{row['id']}-g|", "Claude usage||", "||"]
+        f"WATCHDOG: Blocked: G|{row['id']}-g|", "Claude usage||", "||"]
 
 
 def test_telegram_escapes_plain_notices(project):

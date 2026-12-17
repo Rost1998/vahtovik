@@ -98,13 +98,13 @@ def test_a_plain_scheduled_keeps_the_scheduled_turn_after_a_reply(project):
     assert (row["status"], row["scheduled_at"], row["scheduled_reason"]) == ("scheduled", at, "check the release")
 
 
-def test_waiting_keeps_the_scheduled_turn_for_after_the_answer(project):
+def test_blocked_keeps_the_scheduled_turn_for_after_the_answer(project):
     cfg, state, _ = project.load()
     row = worker(cfg, state)
     operations.schedule(cfg, state, row["id"], after="3h", reason="check")
-    worker_status.declare(cfg, state, state.worker(row["id"]), "waiting", questions=["Which one?"])
+    worker_status.declare(cfg, state, state.worker(row["id"]), "blocked", questions=["Which one?"])
     row = state.worker(row["id"])
-    assert row["status"] == "waiting" and row["scheduled_at"]
+    assert row["status"] == "blocked" and row["scheduled_at"]
 
 
 def test_the_person_can_schedule_and_cancel_a_turn(project):

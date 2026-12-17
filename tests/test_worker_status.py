@@ -32,13 +32,13 @@ def _open_questions(cfg, state) -> str:
     return _context(cfg, state).split("## Open questions\n")[1].split("\n## ")[0].strip()
 
 
-def test_waiting_turn_records_the_questions(project):
+def test_blocked_turn_records_the_questions(project):
     _setup(project)
-    project.queue(turn_answer([work_log()], importance="high", status="waiting",
+    project.queue(turn_answer([work_log()], importance="high", status="blocked",
                               questions=("Which version do we use?", "Is the\nbudget  approved?")))
     cfg, state = _turns(project)
     row = state.active_worker("r1", "g")
-    assert row["status"] == "waiting"
+    assert row["status"] == "blocked"
     assert json.loads(row["questions"]) == ["Which version do we use?", "Is the\nbudget  approved?"]
     assert _open_questions(cfg, state) == "- Which version do we use?\n- Is the budget approved?"
     assert state.row("SELECT status FROM artifacts WHERE id = 'a1'")["status"] == "processed"
@@ -47,7 +47,7 @@ def test_waiting_turn_records_the_questions(project):
 
 def test_finished_clears_the_questions(project):
     _setup(project)
-    project.queue(turn_answer([work_log()], status="waiting", questions=("Why?",)))
+    project.queue(turn_answer([work_log()], status="blocked", questions=("Why?",)))
     _turns(project)
     _setup(project, "a2")
     project.queue(turn_answer([work_log("Answered.")]))
@@ -79,7 +79,7 @@ def test_prompt_hook_marks_the_worker_running_and_keeps_the_session_id(project):
 
 
 @pytest.mark.parametrize("kwargs, error", [
-    ({"status": "waiting"}, "at least one --question"),
+    ({"status": "blocked"}, "at least one --question"),
     ({"status": "finished", "questions": ["Why?"]}, "takes no questions"),
     ({"status": "finished", "summary": "S."}, "give --importance too"),
     ({"status": "finished", "importance": "low", "summary": "S."}, "Work log entry"),
@@ -100,12 +100,24 @@ def test_declare_explains_what_to_fix(project, kwargs, error):
 def test_interactive_status_needs_no_importance_or_work_log(project, monkeypatch, capsys):
     cfg, state, row = _setup(project)
     monkeypatch.setenv("VAHTOVIK_WORKER", row["id"])
-    assert cli.main(["turn", "waiting", "--question", "Shall I go on?"]) == 0
-    assert "recorded: status waiting (1 question)" in capsys.readouterr().out
-    assert state.worker(row["id"])["status"] == "waiting"
-    assert cli.main(["turn", "waiting"]) == 2
+    assert cli.main(["turn", "blocked", "--question", "Shall I go on?"]) == 0
+    assert "recorded: status blocked (1 question)" in capsys.readouterr().out
+    assert state.worker(row["id"])["status"] == "blocked"
+    assert cli.main(["turn", "blocked"]) == 2
     assert "at least one --question" in capsys.readouterr().err
-    assert f"r1/{row['id']}-g: Status waiting (1 question)" in (cfg.root / "data/journal.log").read_text()
+    assert f"r1/{row['id']}-g: Status blocked (1 question)" in (cfg.root / "data/journal.log").read_text()
+
+
+def test_turn_takes_the_old_name_waiting_and_refuses_an_unknown_status(project, monkeypatch, capsys):
+    """A session that started before `waiting` became `blocked` still has the old name in its CLAUDE.md."""
+    _cfg, state, row = _setup(project)
+    monkeypatch.setenv("VAHTOVIK_WORKER", row["id"])
+    assert cli.main(["turn", "waiting", "--question", "Shall I go on?"]) == 0
+    assert ("recorded: status blocked (1 question). `waiting` is called `blocked` now: use `vahtovik turn blocked` "
+            "from now on") in capsys.readouterr().out
+    assert state.worker(row["id"])["status"] == "blocked"
+    assert cli.main(["turn", "paused"]) == 2
+    assert "unknown status 'paused'; give finished, scheduled, blocked or background" in capsys.readouterr().err
 
 
 def test_status_shows_the_reason_in_brackets(project, monkeypatch, capsys):
@@ -129,13 +141,13 @@ def test_status_shows_the_reason_in_brackets(project, monkeypatch, capsys):
     assert "| scheduled (waiting for the merge request), next scheduled turn " in details
     assert "· scheduled (waiting for the merge request), next turn " in listed
 
-    assert cli.main(["turn", "waiting", "--question", "Shall I go on?"]) == 0
+    assert cli.main(["turn", "blocked", "--question", "Shall I go on?"]) == 0
     assert state.worker(row["id"])["status_reason"] == "waiting for a person's answer"
-    assert "waiting (waiting for a person's answer), 1 question" in shown()[0]
+    assert "blocked (waiting for a person's answer), 1 question" in shown()[0]
     long = "waiting for the customer to answer " + "x" * 100
-    assert cli.main(["turn", "waiting", "--question", "Shall I go on?", "--reason", long]) == 0
+    assert cli.main(["turn", "blocked", "--question", "Shall I go on?", "--reason", long]) == 0
     table, details, _listed = shown()
-    assert f"waiting ({long[:57]}...), 1 question" in table and f"waiting ({long})" in details
+    assert f"blocked ({long[:57]}...), 1 question" in table and f"blocked ({long})" in details
 
     assert cli.main(["turn", "finished", "--reason", "the report went out"]) == 0
     assert "finished (the report went out)" in shown()[0]
@@ -178,11 +190,14 @@ def test_an_older_database_gets_its_rows_updated_once(tmp_path):
     path = tmp_path / "v.db"
     state = State(path)
     state.add_worker("a1b2c3", "r1", "g", "G", [], "person", None)
+    state.add_worker("d4e5f6", "r1", "h", "H", [], "person", None)
     state.execute("UPDATE workers SET status = 'idle', variant = NULL")  # as vahtovik kept it before the variants
+    state.execute("UPDATE workers SET status = 'waiting' WHERE id = 'd4e5f6'")
     state.set_meta("schema", "2")
     state.close()
-    row = State(path).worker("a1b2c3")
-    assert (row["status"], row["variant"]) == ("finished", "idle")
+    updated = State(path)
+    assert [(updated.worker(i)["status"], updated.worker(i)["variant"]) for i in ("a1b2c3", "d4e5f6")] == [
+        ("finished", "idle"), ("blocked", None)]
     again = State(path)
     assert again.get_meta("schema") == SCHEMA_VERSION
     again.execute("UPDATE workers SET status = 'idle', variant = NULL")

@@ -93,7 +93,7 @@ def test_tick_fails_turns_whose_window_is_gone(project):
 
 def test_open_starts_a_window_and_the_person_answers_the_agent(project, monkeypatch):
     cfg, state, _, tmux, row = _setup(project)
-    project.queue(turn_answer([work_log()], status="waiting", questions=("Upgrade now?",)))
+    project.queue(turn_answer([work_log()], status="blocked", questions=("Upgrade now?",)))
     _turns(project)
     watchdog.check(cfg, state, tmux, Claude(cfg), "run1")  # the next run's start closes the done window
     shown = []

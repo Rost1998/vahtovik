@@ -36,11 +36,11 @@ LIMIT_ERRORS = ("rate_limit", "billing_error")  # Claude Code's names for a requ
 TOKEN_ERRORS = ("authentication_failed",)  # and for a login that was rejected
 STATUS_ERRORS = {429: "rate_limit", 402: "billing_error", 401: "authentication_failed"}  # the same, in print mode
 STOPPED = "stopped at a limit"  # a window's failure once vahtovik found that its account could not go on
-DONE = ("finished", "scheduled", "waiting")  # statuses of an agent that is done, once it is idle
+DONE = ("finished", "scheduled", "blocked")  # statuses of an agent that is done, once it is idle
 CLOSE_WAIT = 10.0  # seconds for a closed window to let go of its worker
 GO_ON = ("Nothing else changed: your conversation, your folder and your task are the same. Go on where you "
          "stopped. If a command or background work was running, check what became of it first. Then finish by your "
-         "rules, and end with `vahtovik turn finished`, `vahtovik turn scheduled`, `vahtovik turn waiting --question "
+         "rules, and end with `vahtovik turn finished`, `vahtovik turn scheduled`, `vahtovik turn blocked --question "
          "\"...\"` or `vahtovik turn background --reason \"...\"`.")
 MOVED = ("vahtovik: your session runs on another Claude account now, because the usage limit of the earlier one is "
          "full. " + GO_ON)

@@ -170,12 +170,18 @@ def test_parallel_turns_is_5_unless_set(project):
 def test_watchdog_timing_settings(project):
     settings = config_mod.load(project.root).watchdog
     assert settings.every == timedelta(minutes=5)
-    assert settings.notify_waiting_after == settings.notify_waiting_every == timedelta(hours=24)
+    assert settings.notify_blocked_after == settings.notify_blocked_every == timedelta(hours=24)
     _edit_yaml(project.root / "vahtovik.yaml", lambda d: d.update(watchdog={
-        "every": "1m", "notify_every": "2h", "notify_waiting_after": 0, "notify_waiting_every": "12h"}))
+        "every": "1m", "notify_every": "2h", "notify_blocked_after": 0, "notify_blocked_every": "12h"}))
     settings = config_mod.load(project.root).watchdog
     assert settings.notify_every == timedelta(hours=2) and settings.every == timedelta(minutes=1)
-    assert settings.notify_waiting_after == timedelta(0) and settings.notify_waiting_every == timedelta(hours=12)
+    assert settings.notify_blocked_after == timedelta(0) and settings.notify_blocked_every == timedelta(hours=12)
+
+
+def test_the_old_names_of_the_blocked_notice_settings_say_the_new_ones(project):
+    _edit_yaml(project.root / "vahtovik.yaml", lambda d: d.update(watchdog={"notify_waiting_after": "2h"}))
+    with pytest.raises(ConfigError, match="watchdog.notify_waiting_after is called watchdog.notify_blocked_after now"):
+        config_mod.load(project.root)
 
 
 def test_usage_settings_have_defaults_and_can_be_changed(project):
