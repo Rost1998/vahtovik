@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 import yaml
@@ -67,6 +68,17 @@ def test_failed_session_restores_the_source_state(project):
     assert count == 0
     assert (state_dir / "seen.txt").read_text() == "old\n"
     assert state.source_state("p1", "src-a")["last_error"]
+
+
+def test_a_session_past_its_time_limit_is_stopped_and_the_next_source_goes_on(project):
+    project.config(lambda d: d["claude"]["stages"]["monitor"].update(timeout="1s"))
+    project.queue({"mode": "print", "hang": True}, monitor_answer(artifact("b1", "x")))
+    started = time.monotonic()
+    _cfg, state, count = _run(project)
+    assert time.monotonic() - started < 10 and count == 1
+    assert state.source_state("p1", "src-a")["last_error"] == \
+        "vahtovik stopped the session: it ran longer than its time limit, 1s"
+    assert not state.source_state("p1", "src-b")["last_error"]
 
 
 def _stop_run(*_args, **_kwargs):

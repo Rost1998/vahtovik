@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -72,6 +73,7 @@ class SessionResult:
     schema_error: bool = False
     api_error_status: int | None = None  # the HTTP status of the request that failed the session, if one did
     text: str | None = None  # the answer as text: what a session without a schema gives
+    timed_out: bool = False  # vahtovik stopped it at its stage's time limit
 
 
 class Claude:
@@ -312,22 +314,26 @@ class Claude:
         raw_dir.mkdir(parents=True, exist_ok=True)
         raw_path = raw_dir / f"{spec.label}-{attempt}.json"
         started = time.monotonic()
+        limit = spec.settings.timeout
         try:
-            proc = subprocess.run(
-                self.print_args(spec), input=spec.prompt, text=True, capture_output=True,
-                cwd=spec.workdir, env=self.env(spec),
-            )
+            stdout, stderr, code = _print_session(self.print_args(spec), spec.prompt, spec.workdir, self.env(spec),
+                                                  limit.total_seconds() if limit else None)
         except OSError as exc:
             return SessionResult(ok=False, error=f"cannot run {self.cfg.claude.binary}: {exc}")
         except ConfigError as exc:  # the account's folder
             return SessionResult(ok=False, error=str(exc))
+        except subprocess.TimeoutExpired:
+            message = f"vahtovik stopped the session: it ran longer than its time limit, {_limit_text(limit)}"
+            raw_path.write_text(message + "\n")
+            return SessionResult(ok=False, error=message, duration_s=time.monotonic() - started, raw_path=raw_path,
+                                 session_id=spec.session_id, timed_out=True)
         duration = time.monotonic() - started
-        raw_path.write_text(proc.stdout or proc.stderr)
+        raw_path.write_text(stdout or stderr)
         base = {"duration_s": duration, "raw_path": raw_path, "session_id": spec.session_id}
         try:
-            data = json.loads(proc.stdout)
+            data = json.loads(stdout)
         except json.JSONDecodeError:
-            message = tail(proc.stderr or proc.stdout) or f"exit code {proc.returncode}"
+            message = tail(stderr or stdout) or f"exit code {code}"
             return SessionResult(ok=False, error=message, session_missing=SESSION_MISSING in message, **base)
         base["session_id"] = data.get("session_id") or spec.session_id
         base["cost_usd"] = float(data.get("total_cost_usd") or 0)
@@ -344,3 +350,37 @@ class Claude:
                 return SessionResult(ok=False, error=exc.message, schema_error=True, output=output, **base)
         text = data.get("result")
         return SessionResult(ok=True, output=output, text=text if isinstance(text, str) else None, **base)
+
+
+def _print_session(args: list[str], prompt: str, cwd: Path, env: dict[str, str],
+                   timeout: float | None) -> tuple[str, str, int]:
+    """Run a print-mode session: its stdout, stderr and exit code. It runs in a process group of its own, so that
+    when it runs past `timeout`, or vahtovik itself is stopped, the session goes with all the commands it started.
+    Raises subprocess.TimeoutExpired after it stopped such a session."""
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            cwd=cwd, env=env, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(prompt, timeout=timeout)
+    except BaseException:
+        _stop_group(proc)
+        raise
+    return stdout, stderr, proc.returncode
+
+
+def _stop_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:  # it ended meanwhile
+        pass
+    proc.wait()
+    for stream in (proc.stdin, proc.stdout, proc.stderr):  # a command that left the group may still hold one
+        if stream:
+            stream.close()
+
+
+def _limit_text(limit) -> str:
+    seconds = int(limit.total_seconds())
+    for unit, size in (("h", 3600), ("m", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"

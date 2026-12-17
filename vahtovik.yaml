@@ -9,11 +9,13 @@ claude:
   model: opus                 # an alias: Claude Code uses the newest Opus
   effort: high                # low, medium, high, xhigh or max
   stages:                     # settings per stage; a role sets the model and effort of its workers, a poller those of its monitoring
-    monitor: {max_budget_usd: 1.00}   # per monitoring session: one per source per run
-    # worker: {effort: xhigh} # worker sessions are interactive: max_budget_usd does not apply to them
+    monitor: {max_budget_usd: 1.00}   # per monitoring session: one per due source
+    # worker: {effort: xhigh} # worker sessions are interactive: max_budget_usd and timeout do not apply to them
     watchdog: {model: sonnet, effort: medium, max_budget_usd: 1.00}
     # input: {model: opus, effort: xhigh}   # the default: answers your messages from channels with `input`
     # digest: {model: haiku, effort: low, max_budget_usd: 0.10}   # the default: the short texts of the web page and the terminal list
+    # timeout: how long a session may run before vahtovik stops it; 0: no limit. The defaults:
+    # monitor 30m, watchdog 10m, input 30m, digest 2m
   parallel_turns: 5           # the most worker turns that work at once; the rest start at a later run
 
 tmux:                         # workers run in windows of this tmux session; `vahtovik open` shows you one

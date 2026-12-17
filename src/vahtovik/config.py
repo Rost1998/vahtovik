@@ -18,8 +18,11 @@ POLLER_FILE = "poller.yaml"
 OWN_CREDENTIALS = "vahtovik"  # knowledge/credentials/vahtovik.env: the secrets of vahtovik's own process
 STAGES = ("monitor", "worker", "watchdog", "input", "digest")
 STAGE_DEFAULTS = {  # over the claude model and effort, under its stages
-    "input": {"model": "opus", "effort": "xhigh"},
-    "digest": {"model": "haiku", "effort": "low", "max_budget_usd": 0.10},  # short texts of the web page and the list
+    "monitor": {"timeout": "30m"},
+    "watchdog": {"timeout": "10m"},
+    "input": {"model": "opus", "effort": "xhigh", "timeout": "30m"},
+    "digest": {"model": "haiku", "effort": "low", "max_budget_usd": 0.10,  # short texts of the web page and the list
+               "timeout": "2m"},
 }
 SCAN_MODES = ("ai", "script")  # who collects a source's items: an AI session, or the source skill's scan script
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what `claude --effort` takes
@@ -40,6 +43,9 @@ class StageSettings:
     model: str
     effort: str | None = None
     max_budget_usd: float | None = None
+    # how long a print-mode session may run before vahtovik stops it; None: no limit. Worker sessions are
+    # interactive, so it does not apply to them
+    timeout: timedelta | None = None
 
 
 @dataclass
@@ -213,6 +219,7 @@ class Config:
             model=str(merged["model"]),
             effort=merged.get("effort"),
             max_budget_usd=float(budget) if budget is not None else None,
+            timeout=parse_timeout(merged.get("timeout")),
         )
 
     def role(self, name: str) -> Role:
@@ -318,6 +325,13 @@ def parse_interval(value: object) -> timedelta:
     return timedelta(**{unit: int(match[1])})
 
 
+def parse_timeout(value: object) -> timedelta | None:
+    """A stage's `timeout`: an interval such as 30m; 0 or none: no limit."""
+    if value in (None, 0, "0"):
+        return None
+    return parse_interval(value)
+
+
 def parse_times(value: object) -> list[time]:
     """`at`: one time of the day, HH:MM, or a list of them; sorted, without repeats. PyYAML reads an unquoted 20:00
     as the base-60 number 1200, so numbers are taken as minutes."""
@@ -410,6 +424,10 @@ def _stage_overrides(raw: object, where: str) -> dict[str, dict]:
         raise ConfigError(f"{where}: unknown stage {', '.join(sorted(unknown))}; stages: {', '.join(STAGES)}")
     for stage, settings in raw.items():
         check_effort(settings.get("effort"), f"{where}.{stage}")
+        try:
+            parse_timeout(settings.get("timeout"))
+        except ConfigError as exc:
+            raise ConfigError(f"{where}.{stage}.timeout: {exc}") from None
     return raw
 
 

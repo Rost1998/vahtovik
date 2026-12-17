@@ -280,12 +280,26 @@ def test_a_channel_starts_a_new_session_after_a_quiet_hour_unless_set(project):
 
 def test_input_sessions_get_opus_and_xhigh_unless_set(project):
     cfg = config_mod.load(project.root)
-    assert cfg.stage("input") == config_mod.StageSettings("opus", "xhigh")
+    assert cfg.stage("input") == config_mod.StageSettings("opus", "xhigh", timeout=timedelta(minutes=30))
     path = project.root / "vahtovik.yaml"
     _edit_yaml(path, lambda d: d["claude"].update(model="sonnet", effort="low"))
-    assert config_mod.load(project.root).stage("input") == config_mod.StageSettings("opus", "xhigh")
+    assert config_mod.load(project.root).stage("input") == config_mod.StageSettings("opus", "xhigh", timeout=timedelta(minutes=30))
     _edit_yaml(path, lambda d: d["claude"]["stages"].update(input={"effort": "max"}))
-    assert config_mod.load(project.root).stage("input") == config_mod.StageSettings("opus", "max")
+    assert config_mod.load(project.root).stage("input") == config_mod.StageSettings("opus", "max", timeout=timedelta(minutes=30))
+
+
+def test_print_mode_sessions_have_a_time_limit_per_stage(project):
+    cfg = config_mod.load(project.root)
+    assert [cfg.stage(s).timeout for s in config_mod.STAGES] == [
+        timedelta(minutes=30), None, timedelta(minutes=10), timedelta(minutes=30), timedelta(minutes=2)]
+    path = project.root / "vahtovik.yaml"
+    _edit_yaml(path, lambda d: d["claude"]["stages"]["monitor"].update(timeout=0))
+    assert config_mod.load(project.root).stage("monitor").timeout is None
+    _edit_yaml(path, lambda d: d["claude"]["stages"]["monitor"].update(timeout="45m"))
+    assert config_mod.load(project.root).stage("monitor").timeout == timedelta(minutes=45)
+    _edit_yaml(path, lambda d: d["claude"]["stages"]["monitor"].update(timeout="soon"))
+    with pytest.raises(ConfigError, match="claude.stages.monitor.timeout: bad interval 'soon'"):
+        config_mod.load(project.root)
 
 
 def _input(project, **settings) -> None:

@@ -85,7 +85,7 @@ def run_session(cfg: Config, state: State, claude: Claude, spec: SessionSpec, ra
                 reserve: bool = False) -> SessionResult:
     """Run a print-mode session. If it fails and its account turns out to be full, run it again on another one."""
     result = claude.run(spec, raw_dir)
-    if result.ok or not spec.account or result.schema_error or result.session_missing:
+    if result.ok or not spec.account or result.schema_error or result.session_missing or result.timed_out:
         return result
     model = spec.settings.model
     if not cannot_go_on(cfg, state, claude, spec.account, STATUS_ERRORS.get(result.api_error_status), model):
