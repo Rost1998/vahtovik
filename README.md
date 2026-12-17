@@ -48,11 +48,21 @@ data/                      runtime state: vahtovik.db, journal.log, workers/, ar
 `vahtovik run` does one cycle:
 
 1. **Input**: it reads each channel with `input` whose interval has passed, and the vahtovik agent answers the new messages (see Channel-input).
-2. **Monitor**: one throwaway session per due source of each enabled poller. A source is due once its `interval` has passed since it was last monitored, or, with `at`, once the first of its times of the day after that has come. A source without its own `interval` or `at` has its poller's. A source with `scan: script` is read first by its skill's `scan` script, without AI; a session starts only when the script finds new items, and gets them in its prompt. The session follows the source skill and `poller.md`, and returns new artifacts, each with the `role` and `key` of the worker that gets it. vahtovik drops artifacts the poller brought before, spawns the workers that do not exist yet, and saves the artifacts.
+2. **Monitor**: it puts each due source of each enabled poller into the monitoring queue, and goes on: it does not wait for monitoring (see The monitoring queue). A source is due once its `interval` has passed since it was last monitored, or, with `at`, once the first of its times of the day after that has come. A source without its own `interval` or `at` has its poller's.
 3. **Workers**: for each worker with new artifacts, messages in its inbox, or a scheduled turn that is due, vahtovik resumes the worker's session in a tmux window and goes on: it does not wait for the turn to end. The agent works by its role's rules, updates `context.md`, reports with its skills, and ends the turn with its status (see below). At most `claude.parallel_turns` (5) turns work at once; turns that wait for their background work or for a person do not count. The rest start at a later run: every run starts the turns that can start, even when no source is due. A worker whose window is open gets its messages typed in instead, when its agent is idle.
 4. **Deliver**: vahtovik's own failed messages are retried, up to 5 attempts.
 
-Before these steps, a run lets the watchdog look after the worker sessions (see Watchdog), and checks how full the Claude plan's usage limits are (see Usage limits).
+Before these steps, a run lets the watchdog look after the worker sessions (see Watchdog), and checks how full the Claude plan's usage limits are (see Usage limits). So a run takes seconds, or as long as the answers to channel messages take, and long monitoring never holds it.
+
+### The monitoring queue
+
+The due sources wait in a queue, and a process of its own monitors them: `vahtovik queue`, in the tmux window `monitoring` of vahtovik's tmux session. A run starts this process when sources wait in the queue and none works. It goes on after the run ends, and ends itself when the queue holds nothing that it can start.
+
+1. It monitors up to `claude.parallel_monitoring` (10) sources at once, with one throwaway session per source. A source with `scan: script` is read first by its skill's `scan` script, without AI; a session starts only when the script finds new items, and gets them in its prompt. The session follows the source skill and `poller.md`, and returns new artifacts, each with the `role` and `key` of the worker that gets it. vahtovik drops artifacts the poller brought before, spawns the workers that do not exist yet, and saves the artifacts.
+2. As soon as a source brought new artifacts, it starts the turns of the workers that got them, as a run does. It does not wait for the other sources.
+3. It takes the sources that later runs add while it works.
+
+A source stays in the queue until its monitoring ends, so a run never adds it twice. A monitoring session that runs past its time limit, `timeout` (30 minutes), is stopped and counts as failed (see Configuration); only its own place in the queue waits for it. If the process is stopped, the sources it was monitoring start again from their old state with the next process. `vahtovik status` shows what the queue monitors now and what waits. With `--dry-run`, or without tmux, the run works through the queue itself, and waits for it.
 
 ## The knowledge layer
 
@@ -397,16 +407,19 @@ vahtovik writes one short line per key event to `data/journal.log`: runs, messag
 
 ```
 2026-10-17 14:03:12 run 20261017-140312 Started run: uv-releases
-2026-10-17 14:03:12 run 20261017-140312 uv-releases/uv-releases: Started monitoring (rss)
-2026-10-17 14:03:40 run 20261017-140312 uv-tracker/a3f9c2-uv-0-13: Created worker "uv 0.13.x", spawned by poller uv-releases
-2026-10-17 14:03:40 run 20261017-140312 uv-releases/uv-releases: Finished monitoring in 28s: 3 found, 2 new, $0.04
-2026-10-17 14:03:41 run 20261017-140312 uv-tracker/a3f9c2-uv-0-13: Started turn: 2 artifacts, new session 1b2c3d4e, tmux window @3
-2026-10-17 14:03:41 run 20261017-140312 Finished run in 29s: 2 new artifacts, 1 worker turn started, $0.04
-2026-10-17 14:05:10 run 20261017-140312 uv-tracker/a3f9c2-uv-0-13: Status finished, importance high: uv 0.13 ...
+2026-10-17 14:03:12 run 20261017-140312 Started the monitoring queue queue-261017-140312 in tmux window @2
+2026-10-17 14:03:12 run 20261017-140312 Finished run in 0s: 1 source queued for monitoring, 0 worker turns started, $0.00
+2026-10-17 14:03:13 queue-261017-140312 Started the monitoring queue: 1 source
+2026-10-17 14:03:13 queue-261017-140312 uv-releases/uv-releases: Started monitoring (rss)
+2026-10-17 14:03:40 queue-261017-140312 uv-tracker/a3f9c2-uv-0-13: Created worker "uv 0.13.x", spawned by poller uv-releases
+2026-10-17 14:03:40 queue-261017-140312 uv-releases/uv-releases: Finished monitoring in 27s: 3 found, 2 new, $0.04
+2026-10-17 14:03:41 queue-261017-140312 uv-tracker/a3f9c2-uv-0-13: Started turn: 2 artifacts, new session 1b2c3d4e, tmux window @3
+2026-10-17 14:03:41 queue-261017-140312 Finished the monitoring queue in 28s: 2 new artifacts, 1 worker turn started, $0.04
+2026-10-17 14:05:10 queue-261017-140312 uv-tracker/a3f9c2-uv-0-13: Status finished, importance high: uv 0.13 ...
 2026-10-17 15:20:01 interactive         uv-tracker/a3f9c2-uv-0-13: Started interactive session, resumed session 1b2c3d4e
 ```
 
-The second column says who wrote the line: a timer run, an `interactive` session, or a `manual` command. A run does not wait for its turns, so the lines of a turn's agent come after the run's last line, with the run's id. Problems start with "Failed" or "Skipped". A run with nothing due writes one line, such as `Nothing due: uv-releases in 4h12m` (the time until the poller's next source is due), so you can see the timer works.
+The second column says who wrote the line: a timer run, the monitoring queue's process, an `interactive` session, or a `manual` command. Neither a run nor the queue waits for the turns they start, so the lines of a turn's agent come later, with the id of the run or the queue that started the turn. Problems start with "Failed" or "Skipped". A run with nothing due writes one line, such as `Nothing due: uv-releases in 4h12m` (the time until the poller's next source is due), so you can see the timer works. While the monitoring queue works, that line names what it monitors: `Nothing due: the monitoring queue monitors uv-releases/uv-releases (2m10s); ...`.
 
 - `vahtovik log -f`: watch what happens now.
 - `vahtovik log a3f9c2`: one worker's history. Any text works as a filter: a role, a poller, a run, a date.
@@ -505,7 +518,7 @@ The list only shows, as the web page does, except the `Tell:` bar and the `Open 
 
 ## Configuration
 
-- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the default model and effort (`opus`, the newest Opus, and `high`), model, effort, dollar cap and time limit per stage (`monitor`, `worker`, `watchdog`, `input`, and `digest`, the short texts of the web page and the terminal list), how many worker turns work at once (`claude.parallel_turns`), the watchdog's pace and notices, the warnings about the usage limits of the Claude accounts and the line at which new work moves to another account (`usage`), where notices go (`notices`), vahtovik's channels, and the web page's extensions (`gui`). A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). A role or a worker may name several models (see Several models). The watchdog, input channels and those short texts belong to neither, so only `vahtovik.yaml` sets them.
+- `vahtovik.yaml`: Claude login mode (`subscription` or `api-key`), the default model and effort (`opus`, the newest Opus, and `high`), model, effort, dollar cap and time limit per stage (`monitor`, `worker`, `watchdog`, `input`, and `digest`, the short texts of the web page and the terminal list), how many worker turns work at once (`claude.parallel_turns`), how many sources the monitoring queue monitors at once (`claude.parallel_monitoring`), the watchdog's pace and notices, the warnings about the usage limits of the Claude accounts and the line at which new work moves to another account (`usage`), where notices go (`notices`), vahtovik's channels, and the web page's extensions (`gui`). A role sets the model and effort of its workers, and a poller those of its monitoring sessions; they win over `vahtovik.yaml`'s. A worker's own model and effort win over its role's (see A worker's own model and effort). A role or a worker may name several models (see Several models). The watchdog, input channels and those short texts belong to neither, so only `vahtovik.yaml` sets them.
 - `knowledge/`, `roles/`, `pollers/`: see above. `paths: {data, knowledge, skills, roles, pollers}` in `vahtovik.yaml` can move these folders.
 - `knowledge/credentials/*.env`: all secrets; see The knowledge layer.
 
@@ -542,7 +555,7 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 
 | Command | What it does |
 |---|---|
-| `run [--poller P] [--stage input\|monitor\|workers\|deliver] [--force] [--dry-run]` | one cycle; `--force` reads every input channel and monitors every source, whatever their schedules; `--poller` monitors only that poller, starts only the turns of its roles' workers, and leaves the input channels out; `--dry-run` makes vahtovik's channels, and the `send` scripts that the run's workers report with, print instead of send |
+| `run [--poller P] [--stage input\|monitor\|workers\|deliver] [--force] [--dry-run]` | one cycle; it puts the due sources into the monitoring queue and does not wait for them; `--force` reads every input channel and queues every source, whatever their schedules; `--poller` queues only that poller's sources, starts only the turns of its roles' workers, and leaves the input channels out; `--dry-run` makes vahtovik's channels, and the `send` scripts that the run's workers report with, print instead of send |
 | `open WORKER [--new-session]` | show a worker's session window, starting the session if it is not running |
 | `turn finished\|scheduled\|waiting\|background [--importance I] [--summary S] [--question Q ...] [--reason R] [--after 6h] [--at 08:00] [--check-after 30m]` | for agents: end a turn with the worker's status |
 | `worker spawn ROLE/KEY [--title T] [--skill S ...] [--model M] [--effort E] [--message M] [--watch]` | spawn a worker; inside a worker, that worker is its parent, and watches it with `--watch`; with a message, it starts with it at the next run; `--model` and `--effort` give it its own, over its role's; `--model` takes several, such as `fable,opus` |
@@ -577,7 +590,7 @@ A worker is `<id>`, `<id>-<key>` or `<role>/<key>`.
 
 ## Scheduling
 
-vahtovik has no background process. A timer starts one cycle at a fixed period, every minute by default. Each source is monitored only when it is due by its schedule, and the watchdog runs only every `watchdog.every` (5 minutes), but every cycle starts the worker turns that wait. Nothing runs more often than the timer fires, so keep the period at 1 minute, the default.
+A timer starts one cycle at a fixed period, every minute by default. Each source is monitored only when it is due by its schedule, and the watchdog runs only every `watchdog.every` (5 minutes), but every cycle starts the worker turns that wait. Nothing runs more often than the timer fires, so keep the period at 1 minute, the default. The only process that lives longer than a cycle is the monitoring queue's, and it ends when its queue is done.
 
 A poller, or a source, has one of two schedules in `poller.yaml`:
 
@@ -588,7 +601,7 @@ at: ["08:00", "20:00"]          # or: at these times of the day, in the computer
 
 Not both at once. A source without its own `interval` or `at` has its poller's; a poller with neither has `interval: 1h`. With `at`, a source is due at the first of its times after it was last monitored. So a time missed while the computer was off is made up once, at the first run after it is back. A source that was never monitored is due at once, with either schedule. Write the times in quotes: YAML reads an unquoted `20:00` as a number, which vahtovik turns back into the time, but quotes make it plain.
 
-Runs never overlap. Turns go on in their windows after the run that started them, and have no time limit. A run that starts while another is still going does nothing and writes a line such as `Skipped run: run 20261020-140312 has been going for 47m00s`. Sources that are due stay due, so the first run after the long one picks them up. The systemd timer does not even start a run while one is going, so these fires leave no line.
+Runs never overlap. Turns go on in their windows after the run that started them, and have no time limit; monitoring goes on in the queue's process. A run that starts while another is still going does nothing and writes a line such as `Skipped run: run 20261020-140312 has been going for 47m00s`. This happens only when the answers to channel messages take long, since a run waits for nothing else that is long. The systemd timer does not even start a run while one is going, so these fires leave no line.
 
 `vahtovik install-timer [--every 1m]` sets up a systemd user timer and starts it. The period must divide an hour or a day: 1m, 5m, 15m, 30m, 1h, 6h, 1d. Run it again to change the period. `vahtovik uninstall-timer` removes the timer.
 

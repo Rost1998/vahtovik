@@ -31,7 +31,7 @@ Run vahtovik as `uv run vahtovik ...` in the project folder.
 - **Runs**: a timer starts `vahtovik run` every minute. A run:
   1. lets the watchdog look after the worker sessions, every 5 minutes (`watchdog.every`), and checks the usage limits of each Claude account, every 10 minutes (`usage.every`): it warns the `notices` channels when a limit passes 80, 90, 95 and 99% (`usage.warn_at`);
   2. reads the channels with `input`, and lets you answer their new messages;
-  3. monitors each source that is due by its `interval` or its times of the day, `at`, with one AI session per source;
+  3. puts each source that is due by its `interval` or its times of the day, `at`, into the monitoring queue, and does not wait for it. The queue's own process, `vahtovik queue` in the tmux window `monitoring`, monitors up to `claude.parallel_monitoring` (10) sources at once, with one AI session per source, starts the turns of the workers that got new artifacts at once, and ends when the queue is done; `vahtovik status` shows what it monitors;
   4. starts a turn, in a tmux window, for each worker with new artifacts, messages, or a scheduled turn that is due;
   5. retries vahtovik's failed messages.
 - **Channels**, in `vahtovik.yaml`: vahtovik's own, how it talks to the person: your replies, the watchdog's notices, usage warnings. A channel names a skill with a `send` script (and `receive` for `input`), its credentials and settings. Workers never use them; they report with their skills' scripts.
@@ -44,7 +44,7 @@ Run vahtovik as `uv run vahtovik ...` in the project folder.
   - A worker whose account is at 100%, or whose session stopped at a limit, is moved by the next run: vahtovik opens the same session again on another account, in the same turn. A session of vahtovik's own that fails on a full account runs again at once on another one. Nothing of this needs you or the person.
   - The person ranks the accounts with a priority, 0 to 100 (50 by default): among the accounts that can take a session, the highest one gets it, and new sessions go back to it as soon as it is free again. A muted account stays added and gets no session; a worker that is working on it finishes its turn there.
   - A login lasts about a month, a token a year. An account whose login ended is still used, without usage numbers; vahtovik warns before a login ends. The notices about accounts have the subject "Claude accounts".
-- **Configuration**: `vahtovik.yaml` holds the login mode, the model and effort per stage, how many turns work at once, the usage warnings and the line at which new work moves to another account (`usage`), `notices`, and the channels.
+- **Configuration**: `vahtovik.yaml` holds the login mode, the model, effort and time limit per stage, how many turns work at once and how many sources are monitored at once, the usage warnings and the line at which new work moves to another account (`usage`), `notices`, and the channels.
 - **Records**: `uv run vahtovik status [--role R] [-v] [--all]` shows the state, costs, and the Claude accounts with their usage limits; it leaves out the workers that finished more than 24 hours ago, unless `--all`. `uv run vahtovik log [text]` shows what happened. `uv run vahtovik worker list|show` show the workers. Each worker's `context.md` has its history.
 
 ## Rules
