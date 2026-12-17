@@ -60,7 +60,8 @@ def _nothing_due(cfg: Config, state: State, pollers, now: datetime, stage: str |
     text = ", ".join(f"{p.name} in {duration((at - now).total_seconds())}" for p, at in nexts
                      if at and p.name not in queued) or ("no enabled pollers" if not pollers else
                                                           "no sources" if not queued else "")
-    text = "; ".join(filter(None, [monitor_queue.describe(state), text]))
+    queue = monitor_queue.describe(cfg, state)
+    text = "; ".join(filter(None, [f"the monitoring queue {queue}" if queue else None, text]))
     first = state.next_scheduled(roles)
     if first:
         text += f"; next scheduled turn: {workers.name(first)} {_left(first['scheduled_at'])}"
@@ -463,7 +464,7 @@ def _status_table(cfg: Config, state: State, roles: list[str], everything: bool 
         else list(cfg.pollers.values())
     rows = [[p.name, "enabled" if p.enabled else "disabled", _period(state, p), ", ".join(p.roles)] for p in pollers]
     if rows:
-        for line in _table(["poller", "state", "schedule", "roles"], rows, None):
+        for line in [*_table(["poller", "state", "schedule", "roles"], rows, None), _queue_line(cfg, state)]:
             print(line)
         print()
     worker_costs = [state.worker_costs(_since(period)) for period in PERIODS.values()]
@@ -496,6 +497,11 @@ def _status_table(cfg: Config, state: State, roles: list[str], everything: bool 
         print(line)
     for line in _cost_summary(state, dict(PERIODS)):
         print(line)
+
+
+def _queue_line(cfg: Config, state: State) -> str:
+    """What the monitoring queue holds: the sources that its process monitors now, and those that wait."""
+    return f"monitoring queue: {monitor_queue.describe(cfg, state) or 'empty'}"
 
 
 def _inputs(cfg: Config, state: State, verbose: bool = False) -> list[str]:
@@ -655,6 +661,8 @@ def _status_details(cfg: Config, state: State, roles: list[str], everything: boo
             when = _schedule(src) if src.at else f"every {_schedule(src)}"
             print(f"  source {src.id} ({src.skill}, {src.scan} scan): {when}, next "
                   f"{human(at) if at and at > datetime.now(timezone.utc) else 'now'}{error}")
+    if cfg.pollers:
+        print(_queue_line(cfg, state))
     for name in roles:
         role = cfg.roles[name]
         print(f"role {name}: skills {', '.join(role.skills) or 'shared only'}"

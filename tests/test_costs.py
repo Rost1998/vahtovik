@@ -57,6 +57,7 @@ def test_status_shows_the_cost_of_each_worker_its_role_and_all(project, capsys):
         "poller | state   | schedule | roles",
         "-------+---------+----------+------",
         "p1     | enabled | 1h (now) | r1",
+        "monitoring queue: empty",
         "",
         "role | workers  | status                 | parent | artifacts | 24 hours | 30 days",
         "-----+----------+------------------------+--------+-----------+----------+--------",

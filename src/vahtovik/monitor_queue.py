@@ -19,7 +19,7 @@ import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import accounts
@@ -106,16 +106,26 @@ def waiting(cfg: Config, state: State, started_too: bool = False) -> list[Job]:
     return jobs
 
 
-def describe(state: State) -> str | None:
-    """What the queue holds, for the journal's "Nothing due" line and `vahtovik status`; None when it is empty."""
+def describe(cfg: Config, state: State) -> str | None:
+    """What the queue holds, for the journal's "Nothing due" line and `vahtovik status`: "monitors p1/src-a (2m10s)
+    and has 1 source waiting: p1/src-b". None when it is empty."""
     rows = state.queued()
     if not rows:
         return None
-    working = [f"{r['poller']}/{r['source_id']}" for r in rows if r["started_at"]]
-    waits = [f"{r['poller']}/{r['source_id']}" for r in rows if not r["started_at"]]
-    parts = [f"monitors {', '.join(working)}"] if working else []
-    parts += [f"{plural(len(waits), 'source')} wait{'s' if len(waits) == 1 else ''}: {', '.join(waits)}"] if waits else []
-    return "the monitoring queue " + "; ".join(parts)
+    working, now = alive(cfg), datetime.now(timezone.utc)
+    running = [r for r in rows if r["started_at"] and working]
+    waits = [r for r in rows if r not in running]
+    parts = [f"monitors {', '.join(f'{_name(r)} ({_since(r, now)})' for r in running)}"] if running else []
+    parts += [f"has {plural(len(waits), 'source')} waiting: {', '.join(map(_name, waits))}"] if waits else []
+    return " and ".join(parts) + ("" if working else ", and no process works on it now")
+
+
+def _name(row) -> str:
+    return f"{row['poller']}/{row['source_id']}"
+
+
+def _since(row, now: datetime) -> str:
+    return duration((now - datetime.fromisoformat(row["started_at"])).total_seconds())
 
 
 def start(cfg: Config, tmux: Tmux) -> str | None:

@@ -1,9 +1,11 @@
+import re
 import time
 
 from conftest import artifact, monitor_answer, turn_answer, until, work_log
 
 from vahtovik import cli, journal, monitor_queue
 from vahtovik.tmux import Tmux
+from vahtovik.util import file_lock
 
 
 def _lines(project) -> list[tuple[str, str]]:
@@ -87,3 +89,19 @@ def test_the_queue_process_writes_its_own_id_in_the_journal():
     assert journal.who_from_env({"VAHTOVIK_RUN": "queue-261217-140312"}) == "queue-261217-140312"
     assert journal.who_from_env({"VAHTOVIK_RUN": "20261217-140312"}) == "run 20261217-140312"
     assert len(monitor_queue.new_id()) == journal.WHO_WIDTH
+
+
+def test_status_shows_what_the_queue_holds(project, capsys):
+    cfg, state, _ = project.load()
+    assert cli.main(["status"]) == 0
+    assert "monitoring queue: empty" in capsys.readouterr().out
+    for source in ("src-a", "src-b"):
+        state.queue_add("p1", source)
+    state.queue_started("p1", "src-a")
+    with file_lock(monitor_queue.lock_path(cfg)):  # its process works
+        assert cli.main(["status", "-v"]) == 0
+        assert re.search(r"monitoring queue: monitors p1/src-a \(\ds\) and has 1 source waiting: p1/src-b\n",
+                         capsys.readouterr().out)
+    assert cli.main(["status"]) == 0
+    assert ("monitoring queue: has 2 sources waiting: p1/src-a, p1/src-b, and no process works on it now"
+            in capsys.readouterr().out)
