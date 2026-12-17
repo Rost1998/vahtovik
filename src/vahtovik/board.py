@@ -43,7 +43,7 @@ GROUPS = [  # the groups of the list, top to bottom, by the status people see; o
     # person's own statuses join them, or have their own (statuses.grouped)
     ("needs a person", ("blocked", "failed")),
     ("running · background", ("running", "background", "idle")),
-    ("scheduled", ("scheduled",)),
+    ("scheduled", ("scheduled", "retrying")),
     ("finished", ("finished",)),
 ]
 OLD = "finished more than 24 hours ago"  # the last group, folded

@@ -280,11 +280,15 @@ def statuses_text(cfg: Config, role: str) -> str:
              "names, and shows its own name to people and to other workers. When its \"when\" fits, end with it "
              "instead of that built-in status:", ""]
     for status in found:
-        flags = {"finished": "", "scheduled": ' [--after <6h, 1d, ...> | --at <HH:MM>]',
-                 "blocked": ' --question "<question>"' if status.questions_required else ' [--question "<question>"]'}
         reason = ' --reason "<what you wait for>"' if status.reason_required else ' [--reason "<what you wait for>"]'
-        lines.append(f"- `vahtovik turn {status.name}{flags[status.like]}{reason}`: like `{status.like}`. "
-                     f"When: {status.when}")
+        if status.like == "scheduled":  # as `scheduled`: a new time needs its reason
+            command = (f'`vahtovik turn {status.name} --after <6h, 1d, ...> --reason "<what you wait for>"`, or '
+                       f"`--at <HH:MM, or YYYY-MM-DD HH:MM>` instead of `--after`")
+        else:
+            question = "" if status.like == "finished" else \
+                ' --question "<question>"' if status.questions_required else ' [--question "<question>" ...]'
+            command = f"`vahtovik turn {status.name}{question}{reason}`"
+        lines.append(f"- {command}: like `{status.like}`. When: {status.when}")
     return "\n".join(lines) + "\n\n"
 
 

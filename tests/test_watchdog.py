@@ -155,6 +155,20 @@ def test_failed_notice_that_breaks_goes_out_at_the_next_tick(project, monkeypatc
     assert [n["subject"] for n in _notices(state)] == ["WATCHDOG: Failed: G"]
 
 
+def test_a_turn_whose_window_ended_is_tried_again_without_a_check(project):
+    """vahtovik tries a broken turn again by itself: the AI must not resume the old session meanwhile."""
+    cfg, state, claude, tmux, row = _setup(project)
+    project.queue({"mode": "interactive", "hang": True})
+    launch_turn(cfg, state, claude, tmux)
+    until(lambda: project.hook_answers("UserPromptSubmit"))
+    _close(cfg, tmux, row)  # the session died
+    watchdog.tick(cfg, state, tmux, claude, "run2")
+    current = state.worker(row["id"])
+    assert (current["status"], current["variant"]) == ("scheduled", "retrying")
+    assert current["status_reason"].startswith("try 2 of 3: ")
+    assert _watchdog_calls(project) == [] and state.pending_workers(worker_turn.MAX_ATTEMPTS) == [row["id"]]
+
+
 def test_failed_worker_gets_no_turn_until_a_persons_message(project):
     cfg, state, claude, tmux, row = _setup(project)
     project.queue({"mode": "interactive", "hang": True}, watchdog_answer(

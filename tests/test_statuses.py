@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 from conftest import artifact, give, run_turns, turn_answer, work_log, worker
 
-from vahtovik import board, cli, gui, watchdog, worker_status, workers
+from vahtovik import board, cli, gui, operations, watchdog, worker_status, workers
 from vahtovik import config as config_mod
 from vahtovik.config import ConfigError
 from vahtovik.tmux import Tmux
@@ -61,10 +61,12 @@ def test_a_worker_ends_a_turn_with_a_status_of_the_installation(project, monkeyp
     assert cli.main(["turn", "in-review"]) == 2
     assert 'in-review needs --reason "<in a few words: what you wait for>"' in capsys.readouterr().err
     assert cli.main(["turn", "in-review", "--reason", "waiting for the review of !42"]) == 0  # no question needed
-    assert "recorded: status in-review" in capsys.readouterr().out
+    assert capsys.readouterr().out == "recorded: status in-review\n"
     row = state.worker(row["id"])
     assert (row["status"], row["variant"], row["status_reason"]) == ("blocked", "in-review",
                                                                      "waiting for the review of !42")
+    cli.main(["worker", "list", "--status", "in-review"])
+    assert "in-review (waiting for the review of !42) · spawned by" in capsys.readouterr().out  # no "0 questions"
     assert cli.main(["turn", "polling", "--after", "2h", "--reason", "the service is down"]) == 0
     row = state.worker(row["id"])
     assert (row["status"], row["variant"], row["scheduled_reason"]) == ("scheduled", "polling", "the service is down")
@@ -99,8 +101,8 @@ def test_claude_md_lists_the_statuses_and_a_change_reaches_the_next_turn(project
     run_turns(cfg, state, claude, Tmux(cfg))
     row = state.active_worker("r1", "g")
     text = (workers.folder(cfg, row) / "CLAUDE.md").read_text()
-    assert ('- `vahtovik turn in-review [--question "<question>"] --reason "<what you wait for>"`: like `blocked`. '
-            "When: You opened a merge request and wait for a person's review.") in text
+    assert ('- `vahtovik turn in-review [--question "<question>" ...] --reason "<what you wait for>"`: like '
+            "`blocked`. When: You opened a merge request and wait for a person's review.") in text
     assert "\n\nUse `finished`, `scheduled`, `blocked` or a status of your installation only when" in text
     _statuses(project, **{"in-review": {**IN_REVIEW, "when": "You wait for a review."}})
     project.queue(turn_answer([work_log()]))
@@ -108,6 +110,22 @@ def test_claude_md_lists_the_statuses_and_a_change_reaches_the_next_turn(project
     watchdog.check(cfg, state, Tmux(cfg), claude, "run1")  # as a run starts: the done window closes
     run_turns(cfg, state, claude, Tmux(cfg), "run2")
     assert workers.STATUSES_CHANGED in project.calls()[-1]["prompt"]
+
+
+def test_claude_md_shows_each_status_with_the_flags_of_its_like(project):
+    _statuses(project, **{"in-review": IN_REVIEW, "parked": PARKED, "polling": POLLING,
+                          "asks": {"like": "blocked", "when": "You need a decision."}})
+    text = workers.statuses_text(config_mod.load(project.root), "r1")
+    assert text.strip().splitlines()[2:] == [  # in the order of the file, which the test writes sorted
+        '- `vahtovik turn asks --question "<question>" [--reason "<what you wait for>"]`: like `blocked`. When: You '
+        "need a decision.",
+        '- `vahtovik turn in-review [--question "<question>" ...] --reason "<what you wait for>"`: like `blocked`. '
+        "When: You opened a merge request and wait for a person's review.",
+        '- `vahtovik turn parked [--reason "<what you wait for>"]`: like `finished`. When: The work waits for the '
+        "next release.",
+        '- `vahtovik turn polling --after <6h, 1d, ...> --reason "<what you wait for>"`, or `--at <HH:MM, or '
+        "YYYY-MM-DD HH:MM>` instead of `--after`: like `scheduled`. When: You wait for an outside service.",
+    ]
 
 
 def test_without_statuses_claude_md_has_no_list(project):
@@ -198,3 +216,20 @@ def test_a_status_that_is_gone_shows_as_its_like_and_check_names_it(project, cap
     assert (f"note: worker {workers.name(row)} is `in-review`, a status that `statuses` in vahtovik.yaml no longer "
             "has: it works like `blocked` until it ends its next turn") in capsys.readouterr().out
     assert json.loads(json.dumps(gui._worker_json(cfg, state, state.worker(row["id"]))))["variant"] == "in-review"
+
+
+def test_tell_and_artifact_add_say_that_a_failed_worker_waits_for_a_person(project):
+    cfg, state, _ = project.load()
+    row, other = worker(cfg, state), worker(cfg, state, "other")
+    state.set_status(row["id"], "failed", "a screen that is not on the known list")
+    item = json.dumps([{"id": "x1", "title": "X1", "url": "https://example.com/x1", "summary": "S."}])
+    assert operations.add_artifacts(cfg, state, [row["id"]], item, env={}) == [
+        f"added: x1 in {workers.name(row)}, for its next turn: it is failed, and waits until a person's message "
+        "releases it (vahtovik tell)"]
+    tmux = Tmux(cfg)
+    assert operations.tell(cfg, state, tmux, [row["id"]], "Hi.", env={"VAHTOVIK_WORKER": other["id"]}) == [
+        f"{workers.name(row)}: queued: it is failed, and waits until a person's message releases it"]
+    assert operations.tell(cfg, state, tmux, [row["id"]], "Go on.", env={}) == [
+        f"{workers.name(row)}: queued: it is failed, and your message releases it: it gets a turn at the next run, "
+        "with all that waited"]
+

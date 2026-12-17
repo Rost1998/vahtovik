@@ -113,7 +113,8 @@ def sessions_to_check(cfg: Config, state: State, tmux: Tmux, claude: Claude) -> 
     """The sessions the AI should check: every working one (`running` or `background`, with a window or
     without one, which means it was interrupted), and every other one that changed since the last check:
     with an open window, or `finished`, `scheduled` or `blocked` with a window that ended before a check. Not the
-    ones a person looks at, nor the `failed` ones, which wait for a person."""
+    ones a person looks at, nor the `failed` ones, which wait for a person, nor the `retrying` ones: the next run
+    tries their turn again by itself."""
     open_windows = {w.worker: w for w in tmux.windows()}
     found = []
     for row in state.workers():
@@ -122,8 +123,8 @@ def sessions_to_check(cfg: Config, state: State, tmux: Tmux, claude: Claude) -> 
         status, window = row["status"], open_windows.get(row["id"])
         if window and (window.clients or _just_opened(state, row["id"])):
             continue
-        if status == "failed" or (window is None and row["variant"] == "idle"):
-            continue  # it waits for a person, or it has had no turn yet
+        if status == "failed" or row["variant"] == "retrying" or (window is None and row["variant"] == "idle"):
+            continue  # it waits for a person, a run tries it again, or it has had no turn yet
         if window and (state.window_record(row["id"]) or {"failure": None})["failure"] == account_moves.STOPPED:
             continue  # it stopped at a usage limit and waits for a Claude account: a run moves it
         # Times are kept to the second: a change in the second of the last check counts as a change.
@@ -286,7 +287,7 @@ def _act(cfg: Config, state: State, tmux: Tmux, claude: Claude, session: Session
                           reason)
     if action == "none":
         if same_window and row["idle"] and row["status"] in CLOSABLE:
-            _close(cfg, state, tmux, current, f"status {row['status']}, checked by the watchdog")
+            _close(cfg, state, tmux, current, f"status {statuses.shown(row)}, checked by the watchdog")
         else:
             log.info("%s: Watchdog found it right: %s", label, reason)
         return

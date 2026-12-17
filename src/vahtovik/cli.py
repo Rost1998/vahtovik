@@ -434,8 +434,9 @@ def _processed(state: State) -> dict[str, int]:
 def _short_status(row) -> str:
     """A worker's status in the status table: "scheduled (waiting for the merge request), in 5h"."""
     status = operations.status_with_reason(row, 60)
-    if row["status"] == "blocked":
-        status += f", {plural(len(json.loads(row['questions'] or '[]')), 'question')}"
+    questions = len(json.loads(row["questions"] or "[]")) if row["status"] == "blocked" else 0
+    if questions:  # a person's own status like `blocked` may have none
+        status += f", {plural(questions, 'question')}"
     if row["status"] == "scheduled" and row["scheduled_at"]:
         status += f", {_left(row['scheduled_at'])}"
     return status

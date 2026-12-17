@@ -147,7 +147,7 @@ def declare(cfg: Config, state: State, row, status: str, importance: str | None 
     what += f", importance {importance}" if importance else ""
     log.info("%s: Status %s%s", workers.label(row), what, f": {summary[:150]}" if summary else "")
     notify_watchers(state, state.worker(row["id"]), variant or status, summary, questions, own=own)
-    if given != status:
+    if given in RENAMED:
         what += f". `{given}` is called `{status}` now: use `vahtovik turn {status}` from now on"
     return f"recorded: status {what}"
 

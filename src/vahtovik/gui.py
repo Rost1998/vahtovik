@@ -42,7 +42,7 @@ CARD_LINES = 2  # extension lines a card shows at most
 TEXT_SHOWN = 300  # a longer text from a script is cut
 ROWS = [  # the rows of the main page, top to bottom, by the status people see; one in none goes to the third
     ("running · background", ("running", "background")),
-    ("scheduled", ("scheduled",)),
+    ("scheduled", ("scheduled", "retrying")),
     ("blocked · failed · idle", ("blocked", "failed", "idle")),
     ("finished", ("finished",)),
 ]

@@ -172,8 +172,9 @@ def status_text(row, limit: int | None = None) -> str:
     """A worker's status for people: "scheduled (waiting for the merge request), next turn 2026-11-24 18:00",
     "blocked (waiting for a person's answer), 2 questions", "failed (...)"."""
     text = status_with_reason(row, limit)
-    if row["status"] == "blocked":
-        text += f", {plural(len(json.loads(row['questions'] or '[]')), 'question')}"
+    questions = len(json.loads(row["questions"] or "[]")) if row["status"] == "blocked" else 0
+    if questions:  # a person's own status like `blocked` may have none
+        text += f", {plural(questions, 'question')}"
     if row["scheduled_at"]:
         text += f", next turn {_ago(row['scheduled_at'])}"
     if row["archived_at"]:
@@ -582,8 +583,10 @@ def add_artifacts(cfg: Config, state: State, refs: list[str], text: str,
             if added:
                 log.info("%s: Added artifact \"%s\" from %s", workers.label(row), item["title"],
                          inbox.sender_text(state, _sender(env)))
+            when = ", for its next turn" if row["status"] != "failed" else \
+                ", for its next turn: it is failed, and waits until a person's message releases it (vahtovik tell)"
             lines.append(f"{'added' if added else 'there already'}: {item['id']} in {workers.name(row)}"
-                         + ("" if mine or not added else ", for its next turn"))
+                         + ("" if mine or not added else when))
     return lines
 
 
@@ -607,7 +610,13 @@ def tell(cfg: Config, state: State, tmux: Tmux, refs: list[str], message: str,
     for row in targets:
         inbox.send(state, row, _sender(env), message)
         window = tmux.window(row["id"])
-        if window and inbox.deliver_typed(cfg, state, tmux, row, window):
+        if row["status"] == "failed":  # vahtovik leaves it alone until a person's message comes
+            lines.append(f"{workers.name(row)}: queued: it is failed, " + (
+                "and waits until a person's message releases it" if _sender(env).startswith("worker:")
+                else f"and its window is open: open it (vahtovik open {workers.name(row)}); vahtovik types nothing "
+                     "into a failed worker's window" if window
+                else "and your message releases it: it gets a turn at the next run, with all that waited"))
+        elif window and inbox.deliver_typed(cfg, state, tmux, row, window):
             lines.append(f"{workers.name(row)}: typed the message into its open window")
         elif window and window.clients:
             lines.append(f"{workers.name(row)}: queued: a person is looking at its window; vahtovik types the "
