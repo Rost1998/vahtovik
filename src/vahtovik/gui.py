@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import accounts, context_file, knowledge, operations, summaries, usage_limits, workers
+from . import accounts, context_file, knowledge, operations, statuses, summaries, usage_limits, workers
 from .config import Config, ConfigError
 from .state import State
 from .util import human, plural, render, run_json_script
@@ -40,7 +40,7 @@ SCRIPT_TIMEOUT = 10  # seconds a `gui` script may run
 SCRIPTS_AT_ONCE = 4
 CARD_LINES = 2  # extension lines a card shows at most
 TEXT_SHOWN = 300  # a longer text from a script is cut
-ROWS = [  # the rows of the main page, top to bottom; a status that is in none goes to the third
+ROWS = [  # the rows of the main page, top to bottom, by the status people see; one in none goes to the third
     ("running · background", ("running", "background")),
     ("scheduled", ("scheduled",)),
     ("waiting · failed · idle", ("waiting", "maintenance", "failed", "idle")),
@@ -208,7 +208,8 @@ class Extensions:
 def _worker_json(cfg: Config, state: State, row) -> dict:
     """The worker as a `gui` script gets it."""
     return {"id": row["id"], "name": workers.name(row), "role": row["role"], "key": row["key"],
-            "title": row["title"], "status": row["status"], "status_reason": row["status_reason"],
+            "title": row["title"], "status": row["status"], "variant": row["variant"],
+            "status_reason": row["status_reason"],
             "doing": operations.doing(state, row), "spawned_by": row["spawned_by"], "parent": row["parent"],
             "scheduled_at": row["scheduled_at"], "folder": str(workers.folder(cfg, row)),
             "context_md": str(workers.context_md(cfg, row))}
@@ -259,7 +260,7 @@ class Digests(summaries.Summaries):
         if digest is not None and digest.of == of:
             return DigestView(digest.text, None)
         facts = {"id": worker, "label": workers.label(row), "name": workers.name(row), "role": row["role"],
-                 "title": row["title"], "status": row["status"]}
+                 "title": row["title"], "status": statuses.shown(row)}
         self.ask(worker, of, lambda: make_digest(self.cfg, facts, summary), DIGEST_AGAIN)
         progress, why = self.progress(worker)
         if progress in ("running", "queued"):
@@ -380,7 +381,7 @@ def page(cfg: Config, state: State, extensions: Extensions | None = None) -> str
     current = [r for r in rows if not operations.finished_long_ago(r)]
     sections = []
     for number, (label, _statuses) in enumerate(ROWS):
-        members = [r for r in current if _row_of(r["status"]) == number]
+        members = [r for r in current if _row_of(r) == number]
         if label == "scheduled":
             members.sort(key=lambda r: r["scheduled_at"] or "")
         members.sort(key=lambda r: r["status"] not in NEEDS_PERSON)  # stable: the order above stays
@@ -394,9 +395,14 @@ def page(cfg: Config, state: State, extensions: Extensions | None = None) -> str
     return _document(_header(cfg, state, "vahtovik") + body)
 
 
-def _row_of(status: str) -> int:
-    """The number of the row that a worker with this status is in; a status of no row goes to the third."""
-    return next((number for number, (_, statuses) in enumerate(ROWS) if status in statuses), 2)
+def _row_of(row) -> int:
+    """The number of the row that the worker is in: by the status people see, else by its built-in status; a
+    status of no row goes to the third."""
+    for name in (statuses.shown(row), row["status"]):
+        found = next((number for number, (_, names) in enumerate(ROWS) if name in names), None)
+        if found is not None:
+            return found
+    return 2
 
 
 def _cards(state: State, rows: list, extensions: Extensions | None) -> str:
@@ -406,8 +412,8 @@ def _cards(state: State, rows: list, extensions: Extensions | None) -> str:
 def _card(state: State, row, extensions: Extensions | None) -> str:
     """A worker's card: its title, a line, what it does, its extensions' lines, its role and its status."""
     lines = [line for a in (extensions.answers(state, row) if extensions else []) for line in a.card][:CARD_LINES]
-    status = row["status"]
-    right = _next_turn(row["scheduled_at"]) if status == "scheduled" and row["scheduled_at"] else status
+    status = statuses.shown(row)
+    right = _next_turn(row["scheduled_at"]) if row["status"] == "scheduled" and row["scheduled_at"] else status
     return (f'<a class="card" href="/worker/{escape(row["id"])}">'
             f'<div class="title clamp">{escape(row["title"])}</div>'
             f'<div class="doing clamp">{escape(operations.doing(state, row))}</div>'
@@ -435,7 +441,7 @@ def worker_page(cfg: Config, state: State, worker_id: str, extensions: Extension
     row = state.worker(worker_id)
     if row is None or (cfg.scope is not None and row["role"] not in cfg.scope):
         return None
-    status = "archived" if row["archived_at"] else row["status"]
+    status = "archived" if row["archived_at"] else statuses.shown(row)
     facts = _facts(cfg, state, row)
     for answer in extensions.answers(state, row) if extensions else []:
         if answer.error:
@@ -484,7 +490,7 @@ def _worker_link(state: State, worker_id: str, row=None) -> str:
     row = row if row is not None else state.worker(worker_id)
     if row is None:
         return escape(worker_id)
-    return f'<a href="/worker/{escape(row["id"])}">{escape(workers.name(row))}</a> ({escape(row["status"])})'
+    return f'<a href="/worker/{escape(row["id"])}">{escape(workers.name(row))}</a> ({escape(statuses.shown(row))})'
 
 
 def _link(text: str, url: str | None) -> str:

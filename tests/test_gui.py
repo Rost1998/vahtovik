@@ -403,7 +403,8 @@ def test_a_script_gets_the_worker(project):
     row = workers.create(cfg, state, "r1", "lazy", "Lazy one", "person")
     answer = gui.run_script(cfg, "echo", json.dumps(gui._worker_json(cfg, state, row)))
     worker = json.loads(answer.card[0])
-    assert worker["name"] == workers.name(row) and worker["role"] == "r1" and worker["status"] == "idle"
+    assert worker["name"] == workers.name(row) and worker["role"] == "r1"
+    assert (worker["status"], worker["variant"]) == ("finished", "idle")
     assert worker["folder"] == str(workers.folder(cfg, row)) and worker["context_md"].endswith("context.md")
 
 

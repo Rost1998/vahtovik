@@ -187,7 +187,7 @@ Every worker has a status, shown by `vahtovik status` and `vahtovik worker list`
 
 When the agent stops, Claude Code tells vahtovik what background work it still runs for the agent. If the agent said `finished`, `scheduled` or `waiting` while such work runs, vahtovik makes it `background`, and the turn stays open. If it said `background` while nothing runs that would wake it, vahtovik sends it back to work.
 
-A Claude Code hook does not let the agent stop before it runs the command. An automated turn counts as done only then; otherwise it is retried, up to 3 attempts. The statuses are `idle`, `running`, `finished`, `scheduled`, `waiting`, `background`, `maintenance` (set by the watchdog, below) and `failed`.
+A Claude Code hook does not let the agent stop before it runs the command. An automated turn counts as done only then; otherwise it is retried, up to 3 attempts. The statuses are `running`, `finished`, `scheduled`, `waiting`, `background`, `maintenance` (set by the watchdog, below) and `failed`. A worker that has had no turn yet is `idle`: a variant of `finished`, which works like `finished` and only shows another name.
 
 A run starts a scheduled turn once its time comes, and the agent gets the reason in its prompt. New artifacts or messages give the worker a turn earlier, and its scheduled turn stays. A worker has one scheduled turn at most, and nothing repeats by itself: a worker that checks something again and again ends each of those turns with `scheduled` again, as its role's rules say. A failed scheduled turn is tried again at the next runs, up to 3 attempts. You or the vahtovik agent can schedule a worker too: `vahtovik worker schedule <worker> --after 6h|--at 08:00|--off`.
 

@@ -7,7 +7,7 @@ from conftest import artifact, give, run_turns, status_action, turn_answer, work
 
 from vahtovik import cli, context_file, watchdog, worker_status, workers
 from vahtovik.config import ConfigError
-from vahtovik.state import State
+from vahtovik.state import SCHEMA_VERSION, State
 from vahtovik.tmux import Tmux
 
 
@@ -171,7 +171,23 @@ def test_a_database_of_vahtovik_1_is_refused(tmp_path):
     db.close()
     with pytest.raises(ConfigError, match="a database of vahtovik 1"):
         State(path)
-    assert State(tmp_path / "new.db").get_meta("schema") == "2"
+    assert State(tmp_path / "new.db").get_meta("schema") == SCHEMA_VERSION
+
+
+def test_an_older_database_gets_its_rows_updated_once(tmp_path):
+    path = tmp_path / "v.db"
+    state = State(path)
+    state.add_worker("a1b2c3", "r1", "g", "G", [], "person", None)
+    state.execute("UPDATE workers SET status = 'idle', variant = NULL")  # as vahtovik kept it before the variants
+    state.set_meta("schema", "2")
+    state.close()
+    row = State(path).worker("a1b2c3")
+    assert (row["status"], row["variant"]) == ("finished", "idle")
+    again = State(path)
+    assert again.get_meta("schema") == SCHEMA_VERSION
+    again.execute("UPDATE workers SET status = 'idle', variant = NULL")
+    again.close()
+    assert State(path).worker("a1b2c3")["status"] == "idle"  # the updates ran once: they do not run again
 
 
 def test_other_processes_see_a_turns_end_all_at_once(project):

@@ -31,15 +31,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import (accounts, context_file, costs, gui, operations, summaries, timer, usage_limits, watchdog,
-               worker_status, workers)
+from . import (accounts, context_file, costs, gui, operations, statuses, summaries, timer, usage_limits,
+               watchdog, worker_status, workers)
 from .claude_session import Claude
 from .config import Config
 from .state import State
 from .tmux import Tmux
 from .util import human, render, utc_iso
 
-GROUPS = [  # the groups of the list, top to bottom; a status that is in none goes to the first
+GROUPS = [  # the groups of the list, top to bottom, by the status people see; one in none goes to the first
     ("needs a person", ("waiting", "maintenance", "failed")),
     ("running · background", ("running", "background", "idle")),
     ("scheduled", ("scheduled",)),
@@ -153,7 +153,7 @@ class Worker:
     name: str
     label: str
     role: str
-    status: str
+    status: str  # the status people see: a variant's name, or the built-in status (statuses.py)
     when: str  # the status column: the status, or the time left for a scheduled worker
     model: str  # "opus · high"
     title: str
@@ -265,7 +265,7 @@ class Board:
             if title == "scheduled":
                 members.sort(key=lambda r: r["scheduled_at"] or "")
             elif title == "running · background":
-                members.sort(key=lambda r: r["status"] == "idle")  # stable: the most recently changed first
+                members.sort(key=lambda r: statuses.shown(r) == "idle")  # stable: the most recently changed first
             if members:
                 groups.append(Group(title, tuple(self._worker(state, r, ended, now, True, links) for r in members)))
         old = [r for r in rows if group_of(r) == OLD]
@@ -400,10 +400,10 @@ class Board:
                 reason if status == "background" and reason else "starting")
         else:
             doing = doing_text(state, row)
-        return Worker(row["id"], workers.name(row), workers.label(row), row["role"], status, when(row, now),
-                      model_text(self.cfg, state, row), row["title"], reason, row["id"] in ended, doing, live,
-                      str(path) if seen else None, seen, str(workers.folder(self.cfg, row)), tuple(watching),
-                      tuple(watched_by))
+        return Worker(row["id"], workers.name(row), workers.label(row), row["role"], statuses.shown(row),
+                      when(row, now), model_text(self.cfg, state, row), row["title"], reason, row["id"] in ended,
+                      doing, live, str(path) if seen else None, seen, str(workers.folder(self.cfg, row)),
+                      tuple(watching), tuple(watched_by))
 
     def _conversation(self, session_id: str | None) -> Path | None:
         if not session_id:
@@ -598,9 +598,9 @@ def watch_links(state: State, rows) -> dict[str, tuple[list[Link], list[Link]]]:
         if watcher is None or watched is None:
             continue
         found.setdefault(watcher["id"], ([], []))[0].append(Link(watched["id"], workers.name(watched),
-                                                                 watched["status"]))
+                                                                 statuses.shown(watched)))
         found.setdefault(watched["id"], ([], []))[1].append(Link(watcher["id"], workers.name(watcher),
-                                                                 watcher["status"]))
+                                                                 statuses.shown(watcher)))
     return found
 
 
@@ -608,12 +608,16 @@ def group_of(row) -> str:
     """The title of the group a worker is in."""
     if operations.finished_long_ago(row):
         return OLD
-    return next((title for title, statuses in GROUPS if row["status"] in statuses), GROUPS[0][0])
+    name = statuses.shown(row)
+    return next((title for title, names in GROUPS if name in names),
+                next((title for title, names in GROUPS if row["status"] in names), GROUPS[0][0]))
 
 
 def doing_text(state: State, row) -> str:
     """What a worker that is not running does now, from what vahtovik keeps about its status."""
     status, reason = row["status"], " ".join((row["status_reason"] or "").split())
+    if statuses.shown(row) == "idle":
+        return operations.doing(state, row)
     if status == "waiting":
         questions = [" ".join(q.split()) for q in json.loads(row["questions"] or "[]")]
         return (reason or worker_status.WAITING_REASON) + (": " + " · ".join(questions) if questions else "")
@@ -631,7 +635,7 @@ def doing_text(state: State, row) -> str:
 def when(row, now: datetime) -> str:
     """The status column: the status, or for a scheduled worker the time left until its turn."""
     if row["status"] != "scheduled" or not row["scheduled_at"]:
-        return row["status"]
+        return statuses.shown(row)
     seconds = (datetime.fromisoformat(row["scheduled_at"]) - now).total_seconds()
     return "due now" if seconds <= 0 else f"in {span(seconds)}"
 

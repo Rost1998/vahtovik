@@ -12,7 +12,14 @@ from pathlib import Path
 from .config import ConfigError
 from .util import utc_iso
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
+# What brings the rows of an older database up to date: the version it brings them to, and its statements. They run
+# once, in one transaction, at the first start of a newer vahtovik (State._update_rows).
+ROW_UPDATES = {
+    "3": [  # `idle` became a variant of `finished` (statuses.py)
+        "UPDATE workers SET status = 'finished', variant = 'idle' WHERE status = 'idle'",
+    ],
+}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT, status TEXT);
@@ -27,7 +34,8 @@ CREATE TABLE IF NOT EXISTS workers (
     model TEXT, effort TEXT,
     spawned_by TEXT, parent TEXT, created_at TEXT, updated_at TEXT,
     session_id TEXT, session_created_at TEXT, seen TEXT,
-    status TEXT DEFAULT 'idle', status_at TEXT, status_reason TEXT, questions TEXT, summary TEXT,
+    status TEXT DEFAULT 'finished', variant TEXT DEFAULT 'idle', status_at TEXT, status_reason TEXT, questions TEXT,
+    summary TEXT,
     prompt_at TEXT, idle INTEGER DEFAULT 1, stop_blocks INTEGER DEFAULT 0, notified_at TEXT,
     check_after TEXT, checked_at TEXT,
     scheduled_at TEXT, scheduled_reason TEXT, scheduled_attempts INTEGER DEFAULT 0,
@@ -90,7 +98,22 @@ class State:
         self._add_worker_settings()
         for column in ("account", "failure", "model"):  # from before sessions ran on a Claude account of the pool
             self._add_column("windows", column)
-        self.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', ?)", SCHEMA_VERSION)
+        self._add_column("workers", "variant")  # from before the variants of statuses
+        self._update_rows()
+
+    def _update_rows(self) -> None:
+        """Bring the rows of an older database up to date with ROW_UPDATES, once: the schema version in `meta`
+        says which have run. A new database is up to date."""
+        if self.get_meta("schema") == SCHEMA_VERSION:
+            return
+        with self.transaction():
+            found = self.get_meta("schema")  # another process may have done it meanwhile
+            if found is not None:
+                for version in sorted(ROW_UPDATES, key=int):
+                    if int(found) < int(version):
+                        for sql in ROW_UPDATES[version]:
+                            self.execute(sql)
+            self.set_meta("schema", SCHEMA_VERSION)
 
     @classmethod
     def reader(cls, path: Path) -> State:
@@ -264,9 +287,9 @@ class State:
     def add_worker(self, worker_id: str, role: str, key: str, title: str, skills: list[str], spawned_by: str,
                    parent: str | None, model: str | None = None, effort: str | None = None) -> None:
         now = utc_iso()
-        self.execute(
+        self.execute(  # a new worker is `idle`, a variant of `finished`: an older database has other defaults
             "INSERT INTO workers (id, role, key, title, skills, model, effort, spawned_by, parent, created_at, "
-            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "updated_at, status, variant) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'finished', 'idle')",
             worker_id, role, key, title, json.dumps(list(skills)), model, effort, spawned_by, parent, now, now)
 
     def set_worker_settings(self, worker_id: str, model: str | None, effort: str | None) -> None:
@@ -354,12 +377,14 @@ class State:
     # worker status (see worker_status.py)
 
     def set_status(self, worker_id: str, status: str, reason: str | None = None,
-                   questions: list[str] | None = None, check_after: str | None = None) -> None:
-        """Set the status; `questions` replaces the open questions when given."""
+                   questions: list[str] | None = None, check_after: str | None = None,
+                   variant: str | None = None) -> None:
+        """Set the built-in status, and the variant's name, if the status is a variant (statuses.py); `questions`
+        replaces the open questions when given."""
         self.execute(
-            "UPDATE workers SET status = ?, status_at = ?, status_reason = ?, questions = COALESCE(?, questions), "
-            "check_after = ?, notified_at = NULL WHERE id = ?",
-            status, utc_iso(), reason, json.dumps(questions) if questions is not None else None, check_after,
+            "UPDATE workers SET status = ?, variant = ?, status_at = ?, status_reason = ?, "
+            "questions = COALESCE(?, questions), check_after = ?, notified_at = NULL WHERE id = ?",
+            status, variant, utc_iso(), reason, json.dumps(questions) if questions is not None else None, check_after,
             worker_id)
 
     def set_summary(self, worker_id: str, summary: str) -> None:
@@ -368,7 +393,8 @@ class State:
     def prompt_submitted(self, worker_id: str) -> None:
         now = utc_iso()
         self.execute(
-            "UPDATE workers SET status = 'running', status_at = ?, status_reason = NULL, prompt_at = ?, idle = 0, "
+            "UPDATE workers SET status = 'running', variant = NULL, status_at = ?, status_reason = NULL, "
+            "prompt_at = ?, idle = 0, "
             "stop_blocks = 0, check_after = NULL, notified_at = NULL WHERE id = ?", now, now, worker_id)
 
     def agent_stopped(self, worker_id: str) -> None:

@@ -116,7 +116,8 @@ def test_the_person_can_schedule_and_cancel_a_turn(project):
     assert row["status"] == "scheduled" and timedelta(hours=2) < _in(row) <= timedelta(hours=3)
 
     operations.schedule(cfg, state, "r1/g", off=True)
-    assert state.worker(row["id"])["status"] == "idle"  # it never had a turn
+    row = state.worker(row["id"])
+    assert (row["status"], row["variant"]) == ("finished", "idle")  # it never had a turn
 
     operations.schedule(cfg, state, f"{row['id']}-g", at="2099-01-01 08:00")
     assert state.worker(row["id"])["scheduled_at"].startswith("2099-01-01")

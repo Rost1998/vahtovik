@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import jsonschema
 
-from . import artifacts, context_file, inbox, workers
+from . import artifacts, context_file, inbox, statuses, workers
 from .config import Config, ConfigError, check_effort, parse_interval, parse_moment
 from .stages.worker_turn import MAX_ATTEMPTS
 from .state import State
@@ -165,7 +165,7 @@ def status_with_reason(row, limit: int | None = None) -> str:
     reason = " ".join((row["status_reason"] or "").split())
     if limit and len(reason) > limit:
         reason = reason[:limit - 3].rstrip() + "..."
-    return row["status"] + (f" ({reason})" if reason else "")
+    return statuses.shown(row) + (f" ({reason})" if reason else "")
 
 
 def status_text(row, limit: int | None = None) -> str:
@@ -186,9 +186,10 @@ FINISHED_SHOWN = timedelta(days=1)  # status and the web page show a finished wo
 
 def finished_long_ago(row) -> bool:
     """Whether a worker finished more than FINISHED_SHOWN ago: `vahtovik status` leaves it out, unless --all, and
-    the web page puts it in its drop-down list."""
+    the web page puts it in its drop-down list. An `idle` worker never finished: it stays."""
     since = utc_iso(datetime.now(timezone.utc) - FINISHED_SHOWN)
-    return row["status"] == "finished" and (row["status_at"] or row["updated_at"]) < since
+    return (row["status"] == "finished" and row["variant"] != "idle"
+            and (row["status_at"] or row["updated_at"]) < since)
 
 
 @dataclass(frozen=True)
@@ -252,7 +253,7 @@ def _workers_fact(state: State, label: str, ids: list[str]) -> Fact:
     names = []
     for worker_id in ids:
         other = state.worker(worker_id)
-        names.append(f"{workers.name(other)} ({other['status']})" if other else worker_id)
+        names.append(f"{workers.name(other)} ({statuses.shown(other)})" if other else worker_id)
     return Fact(label, ", ".join(names), tuple(ids))
 
 
@@ -272,7 +273,7 @@ def list_workers(cfg: Config, state: State, role: str | None = None, status: str
     if role:
         cfg.role(role)
     roles = [role] if role else (None if cfg.scope is None else cfg.scope)
-    rows = [r for r in state.workers(roles, archived) if not status or r["status"] == status]
+    rows = [r for r in state.workers(roles, archived) if not status or statuses.shown(r) == status]
     if not rows:
         return ["no workers" + (f" of role {role}" if role else "") + (f" with status {status}" if status else "")]
     by_id = {r["id"]: r for r in rows}
@@ -323,9 +324,10 @@ def show(cfg: Config, state: State, ref: str) -> list[str]:
     lines.append(f"  what it does: {doing(state, row)}")
     lines.append(f"  spawned by {workers.describe_spawner(state, row['spawned_by'])} on {_ago(row['created_at'])}; "
                  f"parent: {workers.name(parent) if parent else 'none'}")
-    lines.append("  children: " + (", ".join(f"{workers.name(c)} ({c['status']})" for c in children) or "none"))
-    lines.append("  watches: " + (", ".join(f"{workers.name(w)} ({w['status']})" for w in state.watched(row["id"]))
-                                  or "nobody")
+    lines.append("  children: " + (", ".join(f"{workers.name(c)} ({statuses.shown(c)})" for c in children)
+                                   or "none"))
+    watched = state.watched(row["id"])
+    lines.append("  watches: " + (", ".join(f"{workers.name(w)} ({statuses.shown(w)})" for w in watched) or "nobody")
                  + "; watched by: " + (", ".join(workers.name(w) for w in state.watchers(row["id"])) or "nobody"))
     lines.append("  artifacts: " + (", ".join(f"{n} {s}" for s, n in sorted(counts.items())) or "none")
                  + "; messages: " + (", ".join(f"{n} {s}" for s, n in sorted(messages.items())) or "none"))
@@ -355,11 +357,11 @@ def schedule(cfg: Config, state: State, ref: str, after: str | None = None, at: 
         raise ConfigError("give one of --after, --at and --off")
     row = workers.resolve(cfg, state, ref)
     ref = workers.name(row)
-    done = row["status"] in ("idle", "finished", "scheduled")
+    done = row["status"] in ("finished", "scheduled")
     if off:
         state.set_schedule(row["id"], None)
         if row["status"] == "scheduled":
-            state.set_status(row["id"], "finished" if state.latest_turn(row["id"]) else "idle")
+            state.set_status(row["id"], "finished", variant=None if state.latest_turn(row["id"]) else "idle")
         log.info("%s: Cancelled the next scheduled turn", workers.label(row))
         return [f"{ref}: next scheduled turn: none"]
     try:
@@ -373,8 +375,8 @@ def schedule(cfg: Config, state: State, ref: str, after: str | None = None, at: 
     log.info("%s: Scheduled a turn for %s: %s", workers.label(row), human(when), why)
     lines = [f"{ref}: next scheduled turn: {human(when)} ({why})"]
     if not done:
-        lines.append(f"{ref} is {row['status']} now: the scheduled turn starts once it is done. If its agent ends "
-                     "with `finished`, that cancels the scheduled turn.")
+        lines.append(f"{ref} is {statuses.shown(row)} now: the scheduled turn starts once it is done. If its agent "
+                     "ends with `finished`, that cancels the scheduled turn.")
     return lines
 
 

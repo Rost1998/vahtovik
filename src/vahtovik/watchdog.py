@@ -26,7 +26,7 @@ from .util import duration, human, last_lines, load_schema, plural, render
 log = logging.getLogger(__name__)
 
 GRACE = timedelta(seconds=10)  # a window of `vahtovik open` is left alone this long, so the person can attach to it
-CLOSABLE = ("finished", "scheduled", "waiting", "idle")  # statuses of an agent that is done, once it is idle
+CLOSABLE = ("finished", "scheduled", "waiting")  # statuses of an agent that is done, once it is idle
 WORKING = ("running", "background")  # statuses the AI checks every time, changed or not
 EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 DONE_WHAT = {"press": "Pressed keys", "nudge": "Nudged", "resume": "Resumed", "retry": "Retrying", "failed": "Failed"}
@@ -118,8 +118,8 @@ def sessions_to_check(cfg: Config, state: State, tmux: Tmux, claude: Claude) -> 
         status, window = row["status"], open_windows.get(row["id"])
         if window and (window.clients or _just_opened(state, row["id"])):
             continue
-        if status in ("maintenance", "failed") or (window is None and status == "idle"):
-            continue
+        if status in ("maintenance", "failed") or (window is None and row["variant"] == "idle"):
+            continue  # it waits for a person, or it has had no turn yet
         if window and (state.window_record(row["id"]) or {"failure": None})["failure"] == account_moves.STOPPED:
             continue  # it stopped at a usage limit and waits for a Claude account: a run moves it
         # Times are kept to the second: a change in the second of the last check counts as a change.

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from .. import account_moves, accounts, artifacts, knowledge, memory
+from .. import account_moves, accounts, artifacts, knowledge, memory, statuses
 from ..claude_session import Claude, SessionSpec
 from ..config import Config, Poller, Source
 from ..state import State
@@ -38,7 +38,7 @@ scripts yourself: they would find nothing new. Open an item's link only when the
 
 def _workers_text(state: State, poller: Poller) -> str:
     rows = state.workers(poller.roles)[:MAX_WORKERS_IN_PROMPT]
-    return "\n".join(f"- role `{r['role']}`, key `{r['key']}`: {r['title']} ({r['status']}, updated "
+    return "\n".join(f"- role `{r['role']}`, key `{r['key']}`: {r['title']} ({statuses.shown(r)}, updated "
                      f"{r['updated_at'][:10]})" for r in rows) or "- none yet"
 
 
